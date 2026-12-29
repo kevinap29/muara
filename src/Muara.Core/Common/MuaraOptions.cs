@@ -1,0 +1,60 @@
+namespace Muara.Core.Common;
+
+public sealed class MuaraOptions
+{
+    public const string SectionName = "Muara";
+
+    public string DataDirectory { get; set; } = "data";
+    public HostOptions Host { get; set; } = new();
+    public SecurityOptions Security { get; set; } = new();
+    public ProxyOptions Proxy { get; set; } = new();
+    public AuthOptions Auth { get; set; } = new();
+
+    public static string ResolveDataDirectory(string? configuredPath) =>
+        Path.GetFullPath(string.IsNullOrWhiteSpace(configuredPath) ? "data" : configuredPath.Trim());
+}
+
+public sealed class HostOptions
+{
+    public string PublicBindAddress { get; set; } = "127.0.0.1";
+    public int PublicPort { get; set; } = MuaraConstants.DefaultPublicPort;
+    public string AdminBindAddress { get; set; } = "127.0.0.1";
+    public int AdminPort { get; set; } = MuaraConstants.DefaultAdminPort;
+    public string? PublicBaseUrl { get; set; }
+    public List<string> AllowedAdminHosts { get; set; } =
+    [
+        "127.0.0.1",
+        "localhost",
+        "[::1]"
+    ];
+}
+
+public sealed class SecurityOptions
+{
+    public string? MasterKey { get; set; }
+    public string? OwnerPassphraseHash { get; set; }
+    public bool AllowPrivateNetworkUpstreams { get; set; }
+}
+
+public sealed class ProxyOptions
+{
+    public int HealthProbeIntervalSeconds { get; set; } = 30;
+    public int CircuitBreakerFailureThreshold { get; set; } = 2;
+    public int CircuitBreakerCooldownSeconds { get; set; } = 15;
+    public string ClientName { get; set; } = MuaraConstants.ProductName;
+}
+
+public sealed class AuthOptions
+{
+    public List<string> AllowedRedirectUriPatterns { get; set; } =
+    [
+        "https://*.google.com/*",
+        "http://127.0.0.1:*/*",
+        "http://localhost:*/*",
+        "http://[::1]:*/*"
+    ];
+
+    public List<string> AllowedOrigins { get; set; } = [];
+    public int AccessTokenTtlMinutes { get; set; } = 60;
+    public int RefreshTokenTtlDays { get; set; } = 30;
+}

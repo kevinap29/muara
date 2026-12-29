@@ -1,0 +1,32 @@
+# Build outputs
+bin/
+obj/
+artifacts/
+publish/
+
+# Runtime & local secrets
+/data/
+*.db
+*.db-wal
+*.db-shm
+master.key
+*.env
+.env.*
+!.env.example
+
+# Frontend / Node
+node_modules/
+frontend/.svelte-kit/
+frontend/build/
+src/Muara.Server/wwwroot/
+
+# IDE & Agent state
+.vs/
+.vscode/
+.idea/
+.gemini/plans/
+graphify-out/
+_prototypes/
+*.user
+*.suo
+*.log

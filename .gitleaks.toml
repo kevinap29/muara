@@ -1,0 +1,20 @@
+title = "Muara Gitleaks Configuration"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "muara-token"
+description = "Muara API or OAuth secret token"
+regex = '''\bmur_(?:live|at|rt|sec)_[A-Za-z0-9_-]{16,}\b'''
+keywords = ["mur_live_", "mur_at_", "mur_rt_", "mur_sec_"]
+
+[allowlist]
+description = "Ignore build artifacts, caches, and local agent state"
+paths = [
+  '''(^|/)bin/''',
+  '''(^|/)obj/''',
+  '''(^|/)\.gemini/''',
+  '''(^|/)graphify-out/''',
+  '''(^|/)node_modules/''',
+]

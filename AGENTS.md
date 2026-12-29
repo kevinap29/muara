@@ -1,0 +1,36 @@
+# Muara — Repository Guidelines
+
+## Brand & Identity
+- **Product Name:** **Muara** (strictly no `"MCP"` suffix in product name, UI headers, logos, or wordmarks).
+- **CLI & Tokens:** Binary `muara`; token prefixes `mur_live_*`, `mur_at_*`, `mur_rt_*`, `mur_sec_*`, `mur_client_*`.
+- **Visual System:** Obsidian Zinc (`#09090B`), Surface Charcoal (`#18181B`), Electric Sky (`#0EA5E9`), Glacier Blue (`#38BDF8`), Zinc 100 (`#F4F4F5`); typography `Inter` + `JetBrains Mono`.
+
+## Stack & Architecture (Locked)
+- **Runtime:** `.NET 10` (`net10.0`, `global.json` pinned to `10.0.404`), `Nullable=enable`, `ImplicitUsings=enable`, `TreatWarningsAsErrors=true`, `ModelContextProtocol.AspNetCore 1.4.2`.
+- **Pattern:** Vertical Slice Architecture (VSA) + custom CQRS `IMediator` + `IPipelineBehavior` + `FluentValidation` + typed `Result<T>` / `MuaraError` (no exception-as-control-flow).
+- **MCP Proxy:** Low-level SDK handlers (`WithListToolsHandler` + `WithCallToolHandler`) serving Virtual Profiles (`/mcp` default and `/mcp/{profile}`), lossless JSON Schema 2020-12 / `outputSchema` / `StructuredContent` pass-through, transparent 404 session recovery, and graceful partial availability.
+- **Persistence (DB-First Strict):** SQLite WAL initialized from idempotent `db/migrations/001_init.sql` via `DbFirstSchemaInitializer` + `AddDbContextFactory<MuaraDbContext>` + `SqlitePragmaConnectionInterceptor` (`busy_timeout=5000; synchronous=NORMAL; foreign_keys=ON`).
+  - **FORBIDDEN:** EF Core Code-First migrations (`dotnet ef migrations` / `database update`) and direct DB CLIs (`sqlite3`).
+
+## Project Dependency Direction (Zero Circular References)
+- `src/Muara.Core` — **Leaf project.** Zero references to `Muara.Proxy` or `Muara.Server`.
+- `src/Muara.Proxy` — References `Muara.Core` only.
+- `src/Muara.Server` — Composition root (PR 2+); references `Muara.Core` and `Muara.Proxy`.
+- `tests/Muara.Tests` — xUnit suite.
+
+## Security Invariants
+- **Dual-Port Isolation (PR 2):** `:8200` public MCP/OAuth/healthz only (hard 404 on `/dashboard` & `/admin/*`); `127.0.0.1:8201` localhost-only Admin UI/API with mandatory Admin Passphrase login.
+- **Secret Vault:** Upstream secrets encrypted at-rest in SQLite using `AES-256-GCM` (env master key override or auto-generated `/data/master.key` `0600`). Never return plaintext secrets after save.
+- **Outbound SSRF & Redirect Safety:** Permanently block non-`http`/`https`, `169.254.0.0/16`, `fe80::/10`, and set `AllowAutoRedirect = false`. Loopback/private ranges require explicit `AllowPrivateNetworkUpstreams = true`.
+- **Redaction & Errors:** Scrub `Bearer`, `mur_*`, `haspra_*`, `vlt_*`, and `PRIVATE KEY` via `IOutputRedactor`. Never expose raw `ex.Message` in HTTP/MCP/audit responses.
+- **Windows AV/EDR Hygiene:** No hidden LOLBin launchers, no invasive cross-process P/Invoke, and populate PE metadata in `Directory.Build.props`.
+
+## Build & Test Commands
+```powershell
+dotnet build Muara.slnx
+dotnet test Muara.slnx --no-build
+```
+
+## Docs
+- Architecture & 3-PR roadmap: `docs/ARCHITECTURE.md`
+- Security controls & invariants: `docs/SECURITY.md`
