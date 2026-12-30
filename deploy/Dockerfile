@@ -9,7 +9,7 @@ COPY frontend/ ./
 RUN npm run check && npm run build
 
 # Stage 2: Restore & publish .NET 10 server
-FROM mcr.microsoft.com/dotnet/sdk:10.0 AS dotnet-build
+FROM mcr.microsoft.com/dotnet/sdk:11.0 AS dotnet-build
 WORKDIR /build
 
 COPY global.json Directory.Build.props Muara.slnx ./
