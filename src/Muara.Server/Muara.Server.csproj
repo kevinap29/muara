@@ -2,7 +2,28 @@
   <PropertyGroup>
     <AssemblyTitle>Muara Server</AssemblyTitle>
     <AssemblyName>Muara.Server</AssemblyName>
+    <EmbeddedAdminUiDir Condition="'$(EmbeddedAdminUiDir)' == ''">$(MSBuildProjectDirectory)/wwwroot</EmbeddedAdminUiDir>
+    <SkipEmbeddedAdminUiCheck Condition="'$(SkipEmbeddedAdminUiCheck)' == ''">false</SkipEmbeddedAdminUiCheck>
   </PropertyGroup>
+
+  <ItemGroup>
+    <Content Remove="wwwroot\**" />
+    <None Remove="wwwroot\**" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="$(EmbeddedAdminUiDir)/index.html" LogicalName="Muara.Server.wwwroot.index.html" Condition="Exists('$(EmbeddedAdminUiDir)/index.html')" />
+    <EmbeddedResource Include="$(EmbeddedAdminUiDir)/css/app.css" LogicalName="Muara.Server.wwwroot.css.app.css" Condition="Exists('$(EmbeddedAdminUiDir)/css/app.css')" />
+    <EmbeddedResource Include="$(EmbeddedAdminUiDir)/js/app.js" LogicalName="Muara.Server.wwwroot.js.app.js" Condition="Exists('$(EmbeddedAdminUiDir)/js/app.js')" />
+  </ItemGroup>
+
+  <Target Name="VerifyEmbeddedAdminUi"
+          BeforeTargets="BeforeBuild;PrepareResources"
+          Condition="'$(SkipEmbeddedAdminUiCheck)' != 'true'">
+    <Error Code="MUARA001"
+           Condition="!Exists('$(EmbeddedAdminUiDir)/index.html') or !Exists('$(EmbeddedAdminUiDir)/css/app.css') or !Exists('$(EmbeddedAdminUiDir)/js/app.js')"
+           Text="Embedded Admin UI assets are missing under '$(EmbeddedAdminUiDir)'. Run: npm --prefix frontend ci &amp;&amp; npm --prefix frontend run build" />
+  </Target>
 
   <ItemGroup>
     <InternalsVisibleTo Include="Muara.Tests" />
