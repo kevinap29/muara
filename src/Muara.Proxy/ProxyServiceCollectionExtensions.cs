@@ -11,7 +11,9 @@ public static class ProxyServiceCollectionExtensions
 
         services.AddSingleton<IUpstreamCircuitBreaker, UpstreamCircuitBreaker>();
         services.AddSingleton<UpstreamSessionPool>();
-        services.AddSingleton<IUpstreamProxyClient, StreamableHttpUpstreamClient>();
+        services.AddSingleton<StreamableHttpUpstreamClient>();
+        services.AddSingleton<StdioUpstreamClient>();
+        services.AddSingleton<IUpstreamProxyClient, CompositeUpstreamProxyClient>();
         services.AddSingleton<IToolCatalogAggregator, ToolCatalogAggregator>();
 
         return services;

@@ -1,6 +1,8 @@
+using System.Text.RegularExpressions;
+
 namespace Muara.Server;
 
-public static class ServerConstants
+public static partial class ServerConstants
 {
     public const string AdminSessionCookieName = "muara_admin_session";
     public const string OAuthCsrfCookieName = "muara_oauth_csrf";
@@ -36,6 +38,12 @@ public static class ServerConstants
         "message"
     };
 
+    [GeneratedRegex(@"^[a-z0-9][a-z0-9_-]{0,63}$", RegexOptions.CultureInvariant)]
+    public static partial Regex SafeProfileSlugRegex();
+
+    public static bool IsSafeProfileSlug(string? slug) =>
+        !string.IsNullOrEmpty(slug) && SafeProfileSlugRegex().IsMatch(slug);
+
     public static bool IsReservedProfileSlug(string? slug) =>
         !string.IsNullOrWhiteSpace(slug) && ReservedProfileSlugs.Contains(slug.Trim());
 
@@ -54,6 +62,7 @@ public static class ServerConstants
         public const string OAuth = "oauth";
         public const string Admin = "admin";
         public const string Anonymous = "anonymous";
+        public const string StdioLocal = "stdio_local";
     }
 
     public static class Decisions

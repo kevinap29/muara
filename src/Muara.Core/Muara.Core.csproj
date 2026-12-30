@@ -17,6 +17,9 @@
     <EmbeddedResource Include="..\..\db\migrations\001_init.sql"
                       Link="Data\Sql\001_init.sql"
                       LogicalName="Muara.Core.Sql.001_init.sql" />
+    <EmbeddedResource Include="..\..\db\migrations\002_v020_dcr_and_stdio.sql"
+                      Link="Data\Sql\002_v020_dcr_and_stdio.sql"
+                      LogicalName="Muara.Core.Sql.002_v020_dcr_and_stdio.sql" />
   </ItemGroup>
 
   <ItemGroup>

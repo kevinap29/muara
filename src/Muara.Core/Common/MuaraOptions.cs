@@ -36,6 +36,9 @@ public sealed class SecurityOptions
     public string? MasterKey { get; set; }
     public string? OwnerPassphraseHash { get; set; }
     public bool AllowPrivateNetworkUpstreams { get; set; }
+    public bool AllowStdioUpstreams { get; set; }
+    public List<string> AllowedStdioCommands { get; set; } = [];
+    public List<string> AllowedStdioWorkingDirs { get; set; } = [];
 }
 
 public sealed class ProxyOptions
@@ -43,6 +46,7 @@ public sealed class ProxyOptions
     public int HealthProbeIntervalSeconds { get; set; } = 30;
     public int CircuitBreakerFailureThreshold { get; set; } = 2;
     public int CircuitBreakerCooldownSeconds { get; set; } = 15;
+    public int StdioShutdownTimeoutSeconds { get; set; } = MuaraConstants.DefaultStdioShutdownTimeoutSec;
     public string ClientName { get; set; } = MuaraConstants.ProductName;
 }
 
@@ -61,4 +65,8 @@ public sealed class AuthOptions
     public int RefreshTokenTtlDays { get; set; } = 30;
     public int AdminSessionTtlHours { get; set; } = 12;
     public int ConsentMaxFailures { get; set; } = 20;
+    public bool EnableDynamicClientRegistration { get; set; }
+    public int MaxDynamicOAuthClients { get; set; } = 100;
+    public int DynamicClientTtlDays { get; set; } = 30;
+    public int DcrRateLimitPerMinute { get; set; } = 5;
 }

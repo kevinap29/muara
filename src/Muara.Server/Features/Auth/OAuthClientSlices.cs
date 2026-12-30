@@ -17,7 +17,10 @@ public sealed record OAuthClientDto(
     IReadOnlyList<string> RedirectUris,
     string? AllowedProfileSlug,
     DateTimeOffset CreatedUtc,
-    DateTimeOffset? RevokedUtc);
+    DateTimeOffset? RevokedUtc,
+    bool IsDynamic = false,
+    string TokenEndpointAuthMethod = "none",
+    DateTimeOffset? ExpiresUtc = null);
 
 public sealed record CreateOAuthClientResult(OAuthClientDto Client, string? ClientSecret);
 
@@ -138,6 +141,10 @@ public sealed class CreateOAuthClientHandler(
             ClientSecretHash = plaintextSecret is null ? null : TokenCrypto.ComputeSha256Hex(plaintextSecret),
             RedirectUrisJson = JsonSerializer.Serialize(validatedUris),
             AllowedProfileSlug = allowedProfileSlug,
+            IsDynamic = false,
+            TokenEndpointAuthMethod = request.Confidential ? "client_secret_post" : "none",
+            ExpiresUtc = null,
+            ClientIpHash = null,
             CreatedUtc = now.ToString("O", CultureInfo.InvariantCulture),
             RevokedUtc = null
         };
@@ -152,6 +159,9 @@ public sealed class CreateOAuthClientHandler(
             validatedUris,
             entity.AllowedProfileSlug,
             now,
+            null,
+            entity.IsDynamic,
+            entity.TokenEndpointAuthMethod,
             null);
 
         return Result<CreateOAuthClientResult>.Success(new CreateOAuthClientResult(dto, plaintextSecret));
@@ -180,6 +190,9 @@ public sealed class ListOAuthClientsHandler(
                 HasClientSecret = c.ClientSecretHash != null,
                 c.RedirectUrisJson,
                 c.AllowedProfileSlug,
+                c.IsDynamic,
+                c.TokenEndpointAuthMethod,
+                c.ExpiresUtc,
                 c.CreatedUtc,
                 c.RevokedUtc
             })
@@ -193,7 +206,10 @@ public sealed class ListOAuthClientsHandler(
             OAuthClientJsonHelper.DeserializeRedirectUris(c.RedirectUrisJson),
             c.AllowedProfileSlug,
             ParseRequiredUtc(c.CreatedUtc),
-            ParseNullableUtc(c.RevokedUtc))).ToList();
+            ParseNullableUtc(c.RevokedUtc),
+            c.IsDynamic,
+            c.TokenEndpointAuthMethod,
+            ParseNullableUtc(c.ExpiresUtc))).ToList();
 
         return Result<IReadOnlyList<OAuthClientDto>>.Success(dtos);
     }

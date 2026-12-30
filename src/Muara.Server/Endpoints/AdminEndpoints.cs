@@ -281,12 +281,12 @@ public static class AdminEndpoints
     }
 
     private static async Task<IResult> HandleCreateUpstreamAsync(
-        UpsertUpstreamCommand body,
+        UpsertUpstreamRequest body,
         IMediator mediator,
         AdminEventBroadcaster eventBroadcaster,
         CancellationToken ct)
     {
-        var result = await mediator.SendAsync(body, ct).ConfigureAwait(false);
+        var result = await mediator.SendAsync(ToCommand(body.Slug ?? string.Empty, body), ct).ConfigureAwait(false);
         if (result.IsFailure)
         {
             return MapError(result.Error!);
@@ -298,13 +298,12 @@ public static class AdminEndpoints
 
     private static async Task<IResult> HandleUpdateUpstreamAsync(
         string slug,
-        UpsertUpstreamCommand body,
+        UpsertUpstreamRequest body,
         IMediator mediator,
         AdminEventBroadcaster eventBroadcaster,
         CancellationToken ct)
     {
-        var cmd = body with { Slug = slug };
-        var result = await mediator.SendAsync(cmd, ct).ConfigureAwait(false);
+        var result = await mediator.SendAsync(ToCommand(slug, body), ct).ConfigureAwait(false);
         if (result.IsFailure)
         {
             return MapError(result.Error!);
@@ -313,6 +312,27 @@ public static class AdminEndpoints
         eventBroadcaster.Publish("upstream_health", new { slug = result.Value!.Slug, healthState = result.Value.HealthState });
         return Results.Ok(result.Value);
     }
+
+    private static UpsertUpstreamCommand ToCommand(string slug, UpsertUpstreamRequest body) => new(
+        Slug: slug,
+        DisplayName: body.DisplayName,
+        Url: body.Url ?? string.Empty,
+        Enabled: body.Enabled,
+        AuthType: body.AuthType,
+        AuthHeaderName: body.AuthHeaderName,
+        SecretPlaintext: body.SecretPlaintext,
+        ClearSecret: body.ClearSecret,
+        ToolPrefixMode: body.ToolPrefixMode,
+        DiscoveryTimeoutSec: body.DiscoveryTimeoutSec,
+        CallTimeoutSec: body.CallTimeoutSec,
+        AttachToDefaultProfileOnCreate: body.AttachToDefaultProfileOnCreate,
+        TransportType: body.TransportType,
+        StdioCommand: body.StdioCommand,
+        StdioArgs: body.StdioArgs,
+        StdioWorkingDir: body.StdioWorkingDir,
+        StdioEnv: body.StdioEnv,
+        StdioSecretEnv: body.StdioSecretEnv,
+        ClearEnvSecrets: body.ClearEnvSecrets);
 
     private static async Task<IResult> HandleToggleUpstreamAsync(
         string slug,
@@ -717,6 +737,8 @@ public static class AdminEndpoints
         {
             MuaraConstants.ErrorCodes.ValidationFailed => StatusCodes.Status400BadRequest,
             MuaraConstants.ErrorCodes.SsrfBlocked => StatusCodes.Status400BadRequest,
+            MuaraConstants.ErrorCodes.StdioCommandBlocked => StatusCodes.Status400BadRequest,
+            MuaraConstants.ErrorCodes.InvalidWorkingDirectory => StatusCodes.Status400BadRequest,
             MuaraConstants.ErrorCodes.NotFound => StatusCodes.Status404NotFound,
             MuaraConstants.ErrorCodes.ProfileNotFound => StatusCodes.Status404NotFound,
             MuaraConstants.ErrorCodes.Conflict => StatusCodes.Status409Conflict,
@@ -724,7 +746,10 @@ public static class AdminEndpoints
             ServerConstants.ErrorCodes.Forbidden => StatusCodes.Status403Forbidden,
             ServerConstants.ErrorCodes.CsrfInvalid => StatusCodes.Status403Forbidden,
             MuaraConstants.ErrorCodes.ProfileScopeMismatch => StatusCodes.Status403Forbidden,
+            MuaraConstants.ErrorCodes.StdioDisabled => StatusCodes.Status403Forbidden,
+            MuaraConstants.ErrorCodes.DcrDisabled => StatusCodes.Status403Forbidden,
             ServerConstants.ErrorCodes.RateLimited => StatusCodes.Status429TooManyRequests,
+            MuaraConstants.ErrorCodes.DcrQuotaExceeded => StatusCodes.Status429TooManyRequests,
             _ => StatusCodes.Status500InternalServerError
         };
 
@@ -747,4 +772,25 @@ public static class AdminEndpoints
 
     public sealed record LoginRequest(string? Passphrase);
     public sealed record ToggleUpstreamRequest(bool Enabled);
+
+    public sealed record UpsertUpstreamRequest(
+        string? Slug,
+        string DisplayName,
+        string? Url = null,
+        bool Enabled = true,
+        string AuthType = MuaraConstants.AuthTypes.None,
+        string? AuthHeaderName = null,
+        string? SecretPlaintext = null,
+        bool ClearSecret = false,
+        string ToolPrefixMode = MuaraConstants.ToolPrefixModes.Auto,
+        int DiscoveryTimeoutSec = MuaraConstants.DefaultDiscoveryTimeoutSec,
+        int CallTimeoutSec = MuaraConstants.DefaultCallTimeoutSec,
+        bool AttachToDefaultProfileOnCreate = true,
+        string TransportType = MuaraConstants.TransportTypes.StreamableHttp,
+        string? StdioCommand = null,
+        IReadOnlyList<string>? StdioArgs = null,
+        string? StdioWorkingDir = null,
+        IReadOnlyDictionary<string, string>? StdioEnv = null,
+        IReadOnlyDictionary<string, string>? StdioSecretEnv = null,
+        bool ClearEnvSecrets = false);
 }

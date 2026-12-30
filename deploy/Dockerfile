@@ -17,6 +17,7 @@ COPY src/Muara.Core/Muara.Core.csproj src/Muara.Core/
 COPY src/Muara.Proxy/Muara.Proxy.csproj src/Muara.Proxy/
 COPY src/Muara.Server/Muara.Server.csproj src/Muara.Server/
 COPY tests/Muara.Tests/Muara.Tests.csproj tests/Muara.Tests/
+COPY tests/Muara.Tests.FakeStdioServer/Muara.Tests.FakeStdioServer.csproj tests/Muara.Tests.FakeStdioServer/
 RUN dotnet restore Muara.slnx
 
 COPY db/ db/

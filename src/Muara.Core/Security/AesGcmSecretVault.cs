@@ -17,6 +17,9 @@ public sealed class AesGcmSecretVault : ISecretVault
     public static string BuildUpstreamSecretAad(string upstreamId) =>
         $"muara:upstream:{upstreamId}";
 
+    public static string BuildUpstreamEnvSecretAad(string upstreamId) =>
+        $"muara:upstream:{upstreamId}:env";
+
     public AesGcmSecretVault(IOptions<MuaraOptions> options)
     {
         ArgumentNullException.ThrowIfNull(options);
