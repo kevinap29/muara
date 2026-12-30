@@ -30,7 +30,7 @@ RUN dotnet publish src/Muara.Server/Muara.Server.csproj \
     /p:EnableSourceControlManagerQueries=false
 
 # Stage 3: Minimal non-root runtime (includes ICU + libsqlite3)
-FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS runtime
+FROM mcr.microsoft.com/dotnet/aspnet:11.0 AS runtime
 
 LABEL org.opencontainers.image.title="Muara" \
       org.opencontainers.image.description="Single-binary, zero-IdP self-hosted gateway with OAuth 2.1, dual-port isolation, and virtual profiles." \
