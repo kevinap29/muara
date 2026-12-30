@@ -2,6 +2,7 @@
   <Folder Name="/src/">
     <Project Path="src/Muara.Core/Muara.Core.csproj" />
     <Project Path="src/Muara.Proxy/Muara.Proxy.csproj" />
+    <Project Path="src/Muara.Server/Muara.Server.csproj" />
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/Muara.Tests/Muara.Tests.csproj" />

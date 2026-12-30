@@ -21,6 +21,8 @@ public sealed class HostOptions
     public string AdminBindAddress { get; set; } = "127.0.0.1";
     public int AdminPort { get; set; } = MuaraConstants.DefaultAdminPort;
     public string? PublicBaseUrl { get; set; }
+    public bool TrustProxyHeaders { get; set; }
+    public bool TrustCloudflareHeaders { get; set; }
     public List<string> AllowedAdminHosts { get; set; } =
     [
         "127.0.0.1",
@@ -57,4 +59,6 @@ public sealed class AuthOptions
     public List<string> AllowedOrigins { get; set; } = [];
     public int AccessTokenTtlMinutes { get; set; } = 60;
     public int RefreshTokenTtlDays { get; set; } = 30;
+    public int AdminSessionTtlHours { get; set; } = 12;
+    public int ConsentMaxFailures { get; set; } = 20;
 }

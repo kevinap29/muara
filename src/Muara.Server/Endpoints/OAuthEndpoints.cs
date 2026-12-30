@@ -1,0 +1,1250 @@
+using System.Globalization;
+using System.Text;
+using System.Text.Encodings.Web;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Routing;
+using Microsoft.AspNetCore.WebUtilities;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Options;
+using Muara.Core.Common;
+using Muara.Core.Data;
+using Muara.Server.Cli;
+using Muara.Server.Features.Auth;
+using Muara.Server.Security;
+using Muara.Server.Services;
+
+namespace Muara.Server.Endpoints;
+
+public static class OAuthEndpoints
+{
+    public static string ResolvePublicBaseUrl(MuaraOptions options, BoundPortsState boundPorts)
+    {
+        var configured = options.Host.PublicBaseUrl;
+        if (!string.IsNullOrWhiteSpace(configured))
+        {
+            return configured.Trim().TrimEnd('/');
+        }
+
+        var port = boundPorts.PublicPort > 0 ? boundPorts.PublicPort : options.Host.PublicPort;
+        return string.Create(CultureInfo.InvariantCulture, $"http://127.0.0.1:{port}");
+    }
+
+    public static IEndpointRouteBuilder MapOAuthEndpoints(this IEndpointRouteBuilder endpoints)
+    {
+        endpoints.MapGet("/.well-known/oauth-protected-resource", (
+            IOptions<MuaraOptions> options,
+            BoundPortsState boundPorts) =>
+        {
+            var baseUrl = ResolvePublicBaseUrl(options.Value, boundPorts);
+            return Results.Ok(BuildProtectedResourceMetadata(baseUrl, $"{baseUrl}/mcp"));
+        });
+
+        endpoints.MapGet("/.well-known/oauth-protected-resource/mcp", (
+            IOptions<MuaraOptions> options,
+            BoundPortsState boundPorts) =>
+        {
+            var baseUrl = ResolvePublicBaseUrl(options.Value, boundPorts);
+            return Results.Ok(BuildProtectedResourceMetadata(baseUrl, $"{baseUrl}/mcp"));
+        });
+
+        endpoints.MapGet("/.well-known/oauth-protected-resource/mcp/{profile}", async (
+            string profile,
+            IDbContextFactory<MuaraDbContext> dbContextFactory,
+            IOptions<MuaraOptions> options,
+            BoundPortsState boundPorts,
+            CancellationToken ct) =>
+        {
+            await using var db = await dbContextFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
+            var exists = await db.Profiles
+                .AsNoTracking()
+                .AnyAsync(p => p.Slug == profile, ct)
+                .ConfigureAwait(false);
+
+            if (!exists)
+            {
+                return Results.Json(
+                    new { errorCode = MuaraConstants.ErrorCodes.ProfileNotFound, message = $"Profile '{profile}' was not found." },
+                    statusCode: StatusCodes.Status404NotFound);
+            }
+
+            var baseUrl = ResolvePublicBaseUrl(options.Value, boundPorts);
+            return Results.Ok(BuildProtectedResourceMetadata(baseUrl, $"{baseUrl}/mcp/{profile}"));
+        });
+
+        endpoints.MapGet("/.well-known/oauth-authorization-server", (
+            IOptions<MuaraOptions> options,
+            BoundPortsState boundPorts) =>
+        {
+            var baseUrl = ResolvePublicBaseUrl(options.Value, boundPorts);
+            return Results.Ok(new
+            {
+                issuer = baseUrl,
+                authorization_endpoint = $"{baseUrl}/oauth/authorize",
+                token_endpoint = $"{baseUrl}/oauth/token",
+                revocation_endpoint = $"{baseUrl}/oauth/revoke",
+                response_types_supported = new[] { "code" },
+                grant_types_supported = new[] { "authorization_code", "refresh_token" },
+                code_challenge_methods_supported = new[] { "S256" },
+                token_endpoint_auth_methods_supported = new[] { "none", "client_secret_post", "client_secret_basic" },
+                scopes_supported = new[] { ServerConstants.DefaultOAuthScope }
+            });
+        });
+
+        endpoints.MapGet("/oauth/authorize", HandleAuthorizeGetAsync);
+        endpoints.MapPost("/oauth/authorize", HandleAuthorizePostAsync);
+        endpoints.MapPost("/oauth/token", HandleTokenPostAsync);
+        endpoints.MapPost("/oauth/revoke", HandleRevokePostAsync);
+
+        return endpoints;
+    }
+
+    private static object BuildProtectedResourceMetadata(string baseUrl, string resource) => new
+    {
+        resource,
+        authorization_servers = new[] { baseUrl },
+        bearer_methods_supported = new[] { "header" },
+        scopes_supported = new[] { ServerConstants.DefaultOAuthScope }
+    };
+
+    private static async Task<IResult> HandleAuthorizeGetAsync(
+        HttpContext context,
+        IDbContextFactory<MuaraDbContext> dbContextFactory,
+        AuthRateLimiter rateLimiter,
+        IOptions<MuaraOptions> options,
+        BoundPortsState boundPorts,
+        CancellationToken ct)
+    {
+        var ipKey = ClientIpResolver.ResolveClientIpKey(context, options.Value.Host);
+        if (rateLimiter.IsRateLimited(ipKey, out var retryAfter))
+        {
+            context.Response.Headers.RetryAfter = retryAfter.ToString(CultureInfo.InvariantCulture);
+            return OAuthError(StatusCodes.Status429TooManyRequests, "temporarily_unavailable", "Too many failed attempts.");
+        }
+
+        var req = new AuthorizeRequest(
+            ResponseType: context.Request.Query["response_type"].ToString(),
+            ClientId: context.Request.Query["client_id"].ToString(),
+            RedirectUri: context.Request.Query["redirect_uri"].ToString(),
+            Scope: context.Request.Query["scope"].ToString(),
+            State: context.Request.Query["state"].ToString(),
+            CodeChallenge: context.Request.Query["code_challenge"].ToString(),
+            CodeChallengeMethod: context.Request.Query["code_challenge_method"].ToString(),
+            Resource: context.Request.Query["resource"].ToString());
+
+        var validated = await ValidateAuthorizeRequestAsync(req, dbContextFactory, options.Value, boundPorts, ct)
+            .ConfigureAwait(false);
+
+        if (!validated.Success)
+        {
+            return OAuthError(validated.StatusCode, validated.ErrorCode!, validated.ErrorDescription!);
+        }
+
+        var csrfNonce = TokenCrypto.GenerateNonce();
+        context.Response.Cookies.Append(
+            ServerConstants.OAuthCsrfCookieName,
+            csrfNonce,
+            BuildOAuthCsrfCookieOptions(context));
+
+        return RenderConsentHtml(
+            StatusCodes.Status200OK,
+            context,
+            validated.Client!.ClientName,
+            validated.ProfileSlug!,
+            validated.ParsedRedirectUri!,
+            req,
+            csrfNonce,
+            errorMessage: null);
+    }
+
+    private static async Task<IResult> HandleAuthorizePostAsync(
+        HttpContext context,
+        IDbContextFactory<MuaraDbContext> dbContextFactory,
+        AuthRateLimiter rateLimiter,
+        IAuditLogWriter auditLogWriter,
+        IOptions<MuaraOptions> options,
+        BoundPortsState boundPorts,
+        CancellationToken ct)
+    {
+        var ipKey = ClientIpResolver.ResolveClientIpKey(context, options.Value.Host);
+        if (rateLimiter.IsRateLimited(ipKey, out var retryAfter))
+        {
+            context.Response.Headers.RetryAfter = retryAfter.ToString(CultureInfo.InvariantCulture);
+            return OAuthError(StatusCodes.Status429TooManyRequests, "temporarily_unavailable", "Too many failed attempts.");
+        }
+
+        if (!DualPortIsolationMiddleware.IsAllowedSecFetchSite(context.Request.Headers["Sec-Fetch-Site"]) ||
+            !IsAllowedConsentOrigin(context.Request, options.Value, boundPorts))
+        {
+            return OAuthError(StatusCodes.Status403Forbidden, "access_denied", "Cross-origin consent submission rejected.");
+        }
+
+        if (!context.Request.HasFormContentType)
+        {
+            return OAuthError(StatusCodes.Status400BadRequest, "invalid_request", "Form content type required.");
+        }
+
+        var form = await context.Request.ReadFormAsync(ct).ConfigureAwait(false);
+        var csrfCookie = context.Request.Cookies.TryGetValue(ServerConstants.OAuthCsrfCookieName, out var cookieVal)
+            ? cookieVal
+            : null;
+        var csrfForm = form["csrf_token"].ToString();
+
+        if (string.IsNullOrEmpty(csrfCookie) ||
+            string.IsNullOrEmpty(csrfForm) ||
+            !TokenCrypto.FixedTimeEquals(csrfCookie, csrfForm))
+        {
+            return OAuthError(StatusCodes.Status403Forbidden, "access_denied", "Invalid CSRF token.");
+        }
+
+        var req = new AuthorizeRequest(
+            ResponseType: form["response_type"].ToString(),
+            ClientId: form["client_id"].ToString(),
+            RedirectUri: form["redirect_uri"].ToString(),
+            Scope: form["scope"].ToString(),
+            State: form["state"].ToString(),
+            CodeChallenge: form["code_challenge"].ToString(),
+            CodeChallengeMethod: form["code_challenge_method"].ToString(),
+            Resource: form["resource"].ToString());
+
+        var validated = await ValidateAuthorizeRequestAsync(req, dbContextFactory, options.Value, boundPorts, ct)
+            .ConfigureAwait(false);
+
+        if (!validated.Success)
+        {
+            return OAuthError(validated.StatusCode, validated.ErrorCode!, validated.ErrorDescription!);
+        }
+
+        var action = form["action"].ToString();
+        if (!string.Equals(action, "approve", StringComparison.Ordinal) &&
+            !string.Equals(action, "deny", StringComparison.Ordinal))
+        {
+            return OAuthError(StatusCodes.Status400BadRequest, "invalid_request", "Action must be 'approve' or 'deny'.");
+        }
+
+        if (string.Equals(action, "deny", StringComparison.Ordinal))
+        {
+            ClearOAuthCsrfCookie(context);
+            var denyParams = new Dictionary<string, string?> { ["error"] = "access_denied" };
+            if (!string.IsNullOrEmpty(req.State))
+            {
+                denyParams["state"] = req.State;
+            }
+
+            await auditLogWriter.WriteAsync(new AuditLogEntry(
+                context.TraceIdentifier,
+                ServerConstants.ActorTypes.Anonymous,
+                validated.ProfileSlug,
+                UpstreamSlug: null,
+                ToolName: null,
+                ServerConstants.Decisions.Deny,
+                "ACCESS_DENIED",
+                0,
+                $"OAuth consent denied for client '{validated.Client!.ClientId}'."), ct).ConfigureAwait(false);
+
+            return Results.Redirect(QueryHelpers.AddQueryString(req.RedirectUri, denyParams));
+        }
+
+        if (!rateLimiter.TryReserveAttempt(ipKey, out var reserveRetryAfter))
+        {
+            context.Response.Headers.RetryAfter = reserveRetryAfter.ToString(CultureInfo.InvariantCulture);
+            return OAuthError(StatusCodes.Status429TooManyRequests, "temporarily_unavailable", "Too many failed attempts.");
+        }
+
+        var passphrase = form["passphrase"].ToString();
+        if (!PassphraseHasher.Verify(passphrase, options.Value.Security.OwnerPassphraseHash))
+        {
+            await auditLogWriter.WriteAsync(new AuditLogEntry(
+                context.TraceIdentifier,
+                ServerConstants.ActorTypes.Anonymous,
+                validated.ProfileSlug,
+                UpstreamSlug: null,
+                ToolName: null,
+                ServerConstants.Decisions.Deny,
+                ServerConstants.ErrorCodes.Unauthorized,
+                0,
+                $"OAuth consent passphrase rejected for client '{validated.Client!.ClientId}'."), ct).ConfigureAwait(false);
+
+            if (rateLimiter.IsRateLimited(ipKey, out var retryNow))
+            {
+                context.Response.Headers.RetryAfter = retryNow.ToString(CultureInfo.InvariantCulture);
+                return OAuthError(StatusCodes.Status429TooManyRequests, "temporarily_unavailable", "Too many failed attempts.");
+            }
+
+            return RenderConsentHtml(
+                StatusCodes.Status401Unauthorized,
+                context,
+                validated.Client!.ClientName,
+                validated.ProfileSlug!,
+                validated.ParsedRedirectUri!,
+                req,
+                csrfCookie,
+                errorMessage: "Invalid passphrase.");
+        }
+
+        rateLimiter.Reset(ipKey);
+        ClearOAuthCsrfCookie(context);
+
+        var code = TokenCrypto.GenerateAuthCode();
+        var now = DateTimeOffset.UtcNow;
+        const string effectiveScope = ServerConstants.DefaultOAuthScope;
+
+        await using var db = await dbContextFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
+        db.OAuthAuthCodes.Add(new OAuthAuthCodeEntity
+        {
+            CodeHash = TokenCrypto.ComputeSha256Hex(code),
+            ClientId = validated.Client!.ClientId,
+            RedirectUri = req.RedirectUri,
+            CodeChallenge = req.CodeChallenge,
+            CodeChallengeMethod = "S256",
+            Scope = effectiveScope,
+            ProfileSlug = validated.ProfileSlug!,
+            ExpiresUtc = now.AddSeconds(ServerConstants.AuthCodeTtlSeconds).ToString("O", CultureInfo.InvariantCulture),
+            ConsumedUtc = null
+        });
+        await db.SaveChangesAsync(ct).ConfigureAwait(false);
+
+        await auditLogWriter.WriteAsync(new AuditLogEntry(
+            context.TraceIdentifier,
+            ServerConstants.ActorTypes.OAuth,
+            validated.ProfileSlug,
+            UpstreamSlug: null,
+            ToolName: null,
+            ServerConstants.Decisions.Allow,
+            ErrorCode: null,
+            0,
+            $"OAuth authorization code issued for client '{validated.Client.ClientId}'."), ct).ConfigureAwait(false);
+
+        var successParams = new Dictionary<string, string?> { ["code"] = code };
+        if (!string.IsNullOrEmpty(req.State))
+        {
+            successParams["state"] = req.State;
+        }
+
+        return Results.Redirect(QueryHelpers.AddQueryString(req.RedirectUri, successParams));
+    }
+
+    private static async Task<IResult> HandleTokenPostAsync(
+        HttpContext context,
+        IDbContextFactory<MuaraDbContext> dbContextFactory,
+        AuthRateLimiter rateLimiter,
+        IOptions<MuaraOptions> options,
+        BoundPortsState boundPorts,
+        CancellationToken ct)
+    {
+        SetNoStoreHeaders(context.Response);
+
+        var ipKey = ClientIpResolver.ResolveClientIpKey(context, options.Value.Host);
+        if (rateLimiter.IsRateLimited(ipKey, out var retryAfter))
+        {
+            context.Response.Headers.RetryAfter = retryAfter.ToString(CultureInfo.InvariantCulture);
+            return OAuthError(StatusCodes.Status429TooManyRequests, "temporarily_unavailable", "Too many failed attempts.");
+        }
+
+        if (!context.Request.HasFormContentType)
+        {
+            return OAuthError(StatusCodes.Status400BadRequest, "invalid_request", "Form content type required.");
+        }
+
+        var form = await context.Request.ReadFormAsync(ct).ConfigureAwait(false);
+        var clientAuth = TryExtractClientCredentials(context.Request, form);
+        if (!clientAuth.Success)
+        {
+            rateLimiter.RecordFailure(ipKey);
+            return OAuthError(clientAuth.StatusCode, clientAuth.ErrorCode!, clientAuth.ErrorDescription!);
+        }
+
+        await using var db = await dbContextFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
+        var client = await db.OAuthClients
+            .AsNoTracking()
+            .FirstOrDefaultAsync(c => c.ClientId == clientAuth.ClientId && c.RevokedUtc == null, ct)
+            .ConfigureAwait(false);
+
+        if (client is null || !ValidateClientSecret(client, clientAuth.ClientSecret))
+        {
+            rateLimiter.RecordFailure(ipKey);
+            context.Response.Headers.WWWAuthenticate = "Basic realm=\"muara\"";
+            return OAuthError(StatusCodes.Status401Unauthorized, "invalid_client", "Client authentication failed.");
+        }
+
+        var grantType = form["grant_type"].ToString();
+        var rawResource = form["resource"].ToString();
+        var baseUrl = ResolvePublicBaseUrl(options.Value, boundPorts);
+
+        if (string.Equals(grantType, "authorization_code", StringComparison.Ordinal))
+        {
+            return await HandleAuthorizationCodeGrantAsync(
+                context,
+                db,
+                client,
+                form,
+                rawResource,
+                baseUrl,
+                options.Value,
+                rateLimiter,
+                ipKey,
+                ct).ConfigureAwait(false);
+        }
+
+        if (string.Equals(grantType, "refresh_token", StringComparison.Ordinal))
+        {
+            return await HandleRefreshTokenGrantAsync(
+                db,
+                client,
+                form,
+                rawResource,
+                baseUrl,
+                options.Value,
+                rateLimiter,
+                ipKey,
+                ct).ConfigureAwait(false);
+        }
+
+        return OAuthError(StatusCodes.Status400BadRequest, "unsupported_grant_type", "Grant type is not supported.");
+    }
+
+    private static async Task<IResult> HandleAuthorizationCodeGrantAsync(
+        HttpContext context,
+        MuaraDbContext db,
+        OAuthClientEntity client,
+        IFormCollection form,
+        string rawResource,
+        string baseUrl,
+        MuaraOptions options,
+        AuthRateLimiter rateLimiter,
+        string ipKey,
+        CancellationToken ct)
+    {
+        var code = form["code"].ToString();
+        var redirectUri = form["redirect_uri"].ToString();
+        var codeVerifier = form["code_verifier"].ToString();
+
+        if (string.IsNullOrWhiteSpace(code) ||
+            string.IsNullOrWhiteSpace(redirectUri) ||
+            string.IsNullOrWhiteSpace(codeVerifier))
+        {
+            return OAuthError(StatusCodes.Status400BadRequest, "invalid_request", "Missing required authorization_code parameters.");
+        }
+
+        var codeHash = TokenCrypto.ComputeSha256Hex(code);
+        var authCode = await db.OAuthAuthCodes
+            .AsNoTracking()
+            .FirstOrDefaultAsync(c => c.CodeHash == codeHash, ct)
+            .ConfigureAwait(false);
+
+        if (authCode is null ||
+            authCode.ConsumedUtc is not null ||
+            !string.Equals(authCode.ClientId, client.ClientId, StringComparison.Ordinal) ||
+            !string.Equals(authCode.RedirectUri, redirectUri, StringComparison.Ordinal) ||
+            !string.Equals(authCode.CodeChallengeMethod, "S256", StringComparison.Ordinal))
+        {
+            rateLimiter.RecordFailure(ipKey);
+            return OAuthError(StatusCodes.Status400BadRequest, "invalid_grant", "Authorization code is invalid or already used.");
+        }
+
+        if (!DateTimeOffset.TryParse(authCode.ExpiresUtc, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var expiresUtc) ||
+            expiresUtc <= DateTimeOffset.UtcNow)
+        {
+            rateLimiter.RecordFailure(ipKey);
+            return OAuthError(StatusCodes.Status400BadRequest, "invalid_grant", "Authorization code has expired.");
+        }
+
+        if (!TokenCrypto.VerifyPkceS256(codeVerifier, authCode.CodeChallenge))
+        {
+            rateLimiter.RecordFailure(ipKey);
+            return OAuthError(StatusCodes.Status400BadRequest, "invalid_grant", "PKCE verification failed.");
+        }
+
+        if (!string.IsNullOrWhiteSpace(rawResource))
+        {
+            if (!TryResolveResourceProfile(rawResource, baseUrl, out var requestedProfile, out _) ||
+                !string.Equals(requestedProfile, authCode.ProfileSlug, StringComparison.Ordinal))
+            {
+                return OAuthError(StatusCodes.Status400BadRequest, "invalid_target", "Requested resource does not match authorization code target.");
+            }
+        }
+
+        var profileExists = await db.Profiles
+            .AsNoTracking()
+            .AnyAsync(p => p.Slug == authCode.ProfileSlug, ct)
+            .ConfigureAwait(false);
+
+        if (!profileExists)
+        {
+            return OAuthError(StatusCodes.Status400BadRequest, "invalid_target", "Target profile no longer exists.");
+        }
+
+        var now = DateTimeOffset.UtcNow;
+        var nowIso = now.ToString("O", CultureInfo.InvariantCulture);
+
+        await using var tx = await db.Database.BeginTransactionAsync(ct).ConfigureAwait(false);
+        var consumed = await db.OAuthAuthCodes
+            .Where(c => c.CodeHash == codeHash && c.ConsumedUtc == null)
+            .ExecuteUpdateAsync(
+                setters => setters.SetProperty(c => c.ConsumedUtc, nowIso),
+                ct)
+            .ConfigureAwait(false);
+
+        if (consumed == 0)
+        {
+            rateLimiter.RecordFailure(ipKey);
+            return OAuthError(StatusCodes.Status400BadRequest, "invalid_grant", "Authorization code has already been consumed.");
+        }
+
+        var familyId = TokenCrypto.GenerateFamilyId();
+        var pair = MintTokenPair(db, client.ClientId, authCode.Scope, authCode.ProfileSlug, familyId, now, options);
+        await db.SaveChangesAsync(ct).ConfigureAwait(false);
+        await tx.CommitAsync(ct).ConfigureAwait(false);
+
+        return Results.Ok(new
+        {
+            access_token = pair.AccessToken,
+            token_type = "Bearer",
+            expires_in = pair.ExpiresInSeconds,
+            refresh_token = pair.RefreshToken,
+            scope = authCode.Scope
+        });
+    }
+
+    private static async Task<IResult> HandleRefreshTokenGrantAsync(
+        MuaraDbContext db,
+        OAuthClientEntity client,
+        IFormCollection form,
+        string rawResource,
+        string baseUrl,
+        MuaraOptions options,
+        AuthRateLimiter rateLimiter,
+        string ipKey,
+        CancellationToken ct)
+    {
+        var refreshToken = form["refresh_token"].ToString();
+        if (string.IsNullOrWhiteSpace(refreshToken))
+        {
+            return OAuthError(StatusCodes.Status400BadRequest, "invalid_request", "Missing refresh_token.");
+        }
+
+        var rtHash = TokenCrypto.ComputeSha256Hex(refreshToken);
+        var tokenRow = await db.OAuthTokens
+            .AsNoTracking()
+            .FirstOrDefaultAsync(t => t.TokenHash == rtHash && t.TokenType == ServerConstants.TokenTypes.Refresh, ct)
+            .ConfigureAwait(false);
+
+        if (tokenRow is null || !string.Equals(tokenRow.ClientId, client.ClientId, StringComparison.Ordinal))
+        {
+            rateLimiter.RecordFailure(ipKey);
+            return OAuthError(StatusCodes.Status400BadRequest, "invalid_grant", "Refresh token is invalid.");
+        }
+
+        var now = DateTimeOffset.UtcNow;
+        var nowIso = now.ToString("O", CultureInfo.InvariantCulture);
+
+        if (tokenRow.RevokedUtc is not null)
+        {
+            // Reuse of a rotated/revoked refresh token compromises the entire family.
+            await RevokeFamilyAsync(db, tokenRow.FamilyId, nowIso, ct).ConfigureAwait(false);
+            rateLimiter.RecordFailure(ipKey);
+            return OAuthError(StatusCodes.Status400BadRequest, "invalid_grant", "Refresh token has been revoked.");
+        }
+
+        if (!DateTimeOffset.TryParse(tokenRow.ExpiresUtc, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var expiresUtc) ||
+            expiresUtc <= now)
+        {
+            rateLimiter.RecordFailure(ipKey);
+            return OAuthError(StatusCodes.Status400BadRequest, "invalid_grant", "Refresh token has expired.");
+        }
+
+        if (!string.IsNullOrWhiteSpace(rawResource))
+        {
+            if (!TryResolveResourceProfile(rawResource, baseUrl, out var requestedProfile, out _) ||
+                !string.Equals(requestedProfile, tokenRow.ProfileSlug, StringComparison.Ordinal))
+            {
+                return OAuthError(StatusCodes.Status400BadRequest, "invalid_target", "Requested resource does not match token target.");
+            }
+        }
+
+        var profileExists = await db.Profiles
+            .AsNoTracking()
+            .AnyAsync(p => p.Slug == tokenRow.ProfileSlug, ct)
+            .ConfigureAwait(false);
+
+        if (!profileExists)
+        {
+            await RevokeFamilyAsync(db, tokenRow.FamilyId, nowIso, ct).ConfigureAwait(false);
+            return OAuthError(StatusCodes.Status400BadRequest, "invalid_target", "Target profile no longer exists.");
+        }
+
+        await using var tx = await db.Database.BeginTransactionAsync(ct).ConfigureAwait(false);
+        var revoked = await db.OAuthTokens
+            .Where(t => t.TokenHash == rtHash && t.RevokedUtc == null)
+            .ExecuteUpdateAsync(
+                setters => setters.SetProperty(t => t.RevokedUtc, nowIso),
+                ct)
+            .ConfigureAwait(false);
+
+        if (revoked == 0)
+        {
+            await RevokeFamilyAsync(db, tokenRow.FamilyId, nowIso, ct).ConfigureAwait(false);
+            await tx.CommitAsync(ct).ConfigureAwait(false);
+            rateLimiter.RecordFailure(ipKey);
+            return OAuthError(StatusCodes.Status400BadRequest, "invalid_grant", "Refresh token has already been rotated.");
+        }
+
+        var pair = MintTokenPair(db, client.ClientId, tokenRow.Scope, tokenRow.ProfileSlug, tokenRow.FamilyId, now, options);
+        await db.SaveChangesAsync(ct).ConfigureAwait(false);
+        await tx.CommitAsync(ct).ConfigureAwait(false);
+
+        return Results.Ok(new
+        {
+            access_token = pair.AccessToken,
+            token_type = "Bearer",
+            expires_in = pair.ExpiresInSeconds,
+            refresh_token = pair.RefreshToken,
+            scope = tokenRow.Scope
+        });
+    }
+
+    private static async Task<IResult> HandleRevokePostAsync(
+        HttpContext context,
+        IDbContextFactory<MuaraDbContext> dbContextFactory,
+        AuthRateLimiter rateLimiter,
+        IOptions<MuaraOptions> options,
+        CancellationToken ct)
+    {
+        SetNoStoreHeaders(context.Response);
+
+        var ipKey = ClientIpResolver.ResolveClientIpKey(context, options.Value.Host);
+        if (rateLimiter.IsRateLimited(ipKey, out var retryAfter))
+        {
+            context.Response.Headers.RetryAfter = retryAfter.ToString(CultureInfo.InvariantCulture);
+            return OAuthError(StatusCodes.Status429TooManyRequests, "temporarily_unavailable", "Too many failed attempts.");
+        }
+
+        if (!context.Request.HasFormContentType)
+        {
+            return OAuthError(StatusCodes.Status400BadRequest, "invalid_request", "Form content type required.");
+        }
+
+        var form = await context.Request.ReadFormAsync(ct).ConfigureAwait(false);
+        var rawToken = form["token"].ToString();
+        if (string.IsNullOrWhiteSpace(rawToken))
+        {
+            return OAuthError(StatusCodes.Status400BadRequest, "invalid_request", "Missing token parameter.");
+        }
+
+        await using var db = await dbContextFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
+
+        string? authorizedClientId = null;
+        var hasBasic = context.Request.Headers.Authorization.ToString().StartsWith("Basic ", StringComparison.OrdinalIgnoreCase);
+        var hasBearer = context.Request.Headers.Authorization.ToString().StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase);
+
+        if (hasBearer)
+        {
+            var bearer = context.Request.Headers.Authorization.ToString()["Bearer ".Length..].Trim();
+            if (!string.IsNullOrEmpty(bearer))
+            {
+                var now = DateTimeOffset.UtcNow;
+                var bearerHash = TokenCrypto.ComputeSha256Hex(bearer);
+                var bearerRow = await db.OAuthTokens
+                    .AsNoTracking()
+                    .FirstOrDefaultAsync(
+                        t => t.TokenHash == bearerHash &&
+                             t.TokenType == ServerConstants.TokenTypes.Access &&
+                             t.RevokedUtc == null,
+                        ct)
+                    .ConfigureAwait(false);
+
+                if (bearerRow is not null &&
+                    DateTimeOffset.TryParse(bearerRow.ExpiresUtc, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var bearerExpiry) &&
+                    bearerExpiry > now)
+                {
+                    var clientActive = await db.OAuthClients
+                        .AsNoTracking()
+                        .AnyAsync(c => c.ClientId == bearerRow.ClientId && c.RevokedUtc == null, ct)
+                        .ConfigureAwait(false);
+
+                    if (clientActive)
+                    {
+                        authorizedClientId = bearerRow.ClientId;
+                    }
+                }
+            }
+
+            if (authorizedClientId is null)
+            {
+                var blocked = rateLimiter.RecordFailure(ipKey);
+                if (blocked && rateLimiter.IsRateLimited(ipKey, out var retryNow))
+                {
+                    context.Response.Headers.RetryAfter = retryNow.ToString(CultureInfo.InvariantCulture);
+                    return OAuthError(StatusCodes.Status429TooManyRequests, "temporarily_unavailable", "Too many failed attempts.");
+                }
+
+                return OAuthError(StatusCodes.Status401Unauthorized, "invalid_client", "Bearer authentication failed.");
+            }
+
+            rateLimiter.Reset(ipKey);
+        }
+        else if (hasBasic || form.ContainsKey("client_id"))
+        {
+            var clientAuth = TryExtractClientCredentials(context.Request, form);
+            if (!clientAuth.Success)
+            {
+                var blocked = rateLimiter.RecordFailure(ipKey);
+                if (blocked && rateLimiter.IsRateLimited(ipKey, out var retryNow))
+                {
+                    context.Response.Headers.RetryAfter = retryNow.ToString(CultureInfo.InvariantCulture);
+                    return OAuthError(StatusCodes.Status429TooManyRequests, "temporarily_unavailable", "Too many failed attempts.");
+                }
+
+                return OAuthError(clientAuth.StatusCode, clientAuth.ErrorCode!, clientAuth.ErrorDescription!);
+            }
+
+            var client = await db.OAuthClients
+                .AsNoTracking()
+                .FirstOrDefaultAsync(c => c.ClientId == clientAuth.ClientId && c.RevokedUtc == null, ct)
+                .ConfigureAwait(false);
+
+            if (client is null || !ValidateClientSecret(client, clientAuth.ClientSecret))
+            {
+                var blocked = rateLimiter.RecordFailure(ipKey);
+                if (blocked && rateLimiter.IsRateLimited(ipKey, out var retryNow))
+                {
+                    context.Response.Headers.RetryAfter = retryNow.ToString(CultureInfo.InvariantCulture);
+                    return OAuthError(StatusCodes.Status429TooManyRequests, "temporarily_unavailable", "Too many failed attempts.");
+                }
+
+                context.Response.Headers.WWWAuthenticate = "Basic realm=\"muara\"";
+                return OAuthError(StatusCodes.Status401Unauthorized, "invalid_client", "Client authentication failed.");
+            }
+
+            rateLimiter.Reset(ipKey);
+            authorizedClientId = client.ClientId;
+        }
+        else
+        {
+            return OAuthError(StatusCodes.Status401Unauthorized, "invalid_client", "Client or Bearer authentication required.");
+        }
+
+        if (authorizedClientId is not null)
+        {
+            var tokenHash = TokenCrypto.ComputeSha256Hex(rawToken);
+            var target = await db.OAuthTokens
+                .AsNoTracking()
+                .FirstOrDefaultAsync(t => t.TokenHash == tokenHash && t.ClientId == authorizedClientId, ct)
+                .ConfigureAwait(false);
+
+            if (target is not null)
+            {
+                var nowIso = DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture);
+                if (string.Equals(target.TokenType, ServerConstants.TokenTypes.Refresh, StringComparison.Ordinal))
+                {
+                    await RevokeFamilyAsync(db, target.FamilyId, nowIso, ct).ConfigureAwait(false);
+                }
+                else
+                {
+                    await db.OAuthTokens
+                        .Where(t => t.TokenHash == tokenHash && t.RevokedUtc == null)
+                        .ExecuteUpdateAsync(
+                            setters => setters.SetProperty(t => t.RevokedUtc, nowIso),
+                            ct)
+                        .ConfigureAwait(false);
+                }
+            }
+        }
+
+        // RFC 7009: always return 200 OK to avoid revealing token existence.
+        return Results.Ok();
+    }
+
+    private static (string AccessToken, string RefreshToken, int ExpiresInSeconds) MintTokenPair(
+        MuaraDbContext db,
+        string clientId,
+        string scope,
+        string profileSlug,
+        string familyId,
+        DateTimeOffset now,
+        MuaraOptions options)
+    {
+        var accessTtlMinutes = Math.Max(1, options.Auth.AccessTokenTtlMinutes);
+        var refreshTtlDays = Math.Max(1, options.Auth.RefreshTokenTtlDays);
+        var accessToken = TokenCrypto.GenerateAccessToken();
+        var refreshToken = TokenCrypto.GenerateRefreshToken();
+        var createdIso = now.ToString("O", CultureInfo.InvariantCulture);
+
+        db.OAuthTokens.Add(new OAuthTokenEntity
+        {
+            TokenHash = TokenCrypto.ComputeSha256Hex(accessToken),
+            TokenType = ServerConstants.TokenTypes.Access,
+            ClientId = clientId,
+            Scope = scope,
+            ProfileSlug = profileSlug,
+            FamilyId = familyId,
+            ExpiresUtc = now.AddMinutes(accessTtlMinutes).ToString("O", CultureInfo.InvariantCulture),
+            RevokedUtc = null,
+            CreatedUtc = createdIso
+        });
+
+        db.OAuthTokens.Add(new OAuthTokenEntity
+        {
+            TokenHash = TokenCrypto.ComputeSha256Hex(refreshToken),
+            TokenType = ServerConstants.TokenTypes.Refresh,
+            ClientId = clientId,
+            Scope = scope,
+            ProfileSlug = profileSlug,
+            FamilyId = familyId,
+            ExpiresUtc = now.AddDays(refreshTtlDays).ToString("O", CultureInfo.InvariantCulture),
+            RevokedUtc = null,
+            CreatedUtc = createdIso
+        });
+
+        return (accessToken, refreshToken, accessTtlMinutes * 60);
+    }
+
+    private static Task<int> RevokeFamilyAsync(
+        MuaraDbContext db,
+        string familyId,
+        string revokedIso,
+        CancellationToken ct) =>
+        db.OAuthTokens
+            .Where(t => t.FamilyId == familyId && t.RevokedUtc == null)
+            .ExecuteUpdateAsync(
+                setters => setters.SetProperty(t => t.RevokedUtc, revokedIso),
+                ct);
+
+    private static async Task<AuthorizeValidationResult> ValidateAuthorizeRequestAsync(
+        AuthorizeRequest req,
+        IDbContextFactory<MuaraDbContext> dbContextFactory,
+        MuaraOptions options,
+        BoundPortsState boundPorts,
+        CancellationToken ct)
+    {
+        if (!string.Equals(req.ResponseType, "code", StringComparison.Ordinal))
+        {
+            return AuthorizeValidationResult.Fail(StatusCodes.Status400BadRequest, "unsupported_response_type", "Only response_type=code is supported.");
+        }
+
+        if (string.IsNullOrWhiteSpace(req.ClientId))
+        {
+            return AuthorizeValidationResult.Fail(StatusCodes.Status400BadRequest, "invalid_request", "Missing client_id.");
+        }
+
+        if (string.IsNullOrWhiteSpace(req.RedirectUri))
+        {
+            return AuthorizeValidationResult.Fail(StatusCodes.Status400BadRequest, "invalid_request", "Missing redirect_uri.");
+        }
+
+        if (!string.Equals(req.CodeChallengeMethod, "S256", StringComparison.Ordinal))
+        {
+            return AuthorizeValidationResult.Fail(StatusCodes.Status400BadRequest, "invalid_request", "Only code_challenge_method=S256 is supported.");
+        }
+
+        if (!TokenCrypto.IsValidPkceCodeChallenge(req.CodeChallenge))
+        {
+            return AuthorizeValidationResult.Fail(StatusCodes.Status400BadRequest, "invalid_request", "Missing or invalid code_challenge.");
+        }
+
+        await using var db = await dbContextFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
+        var client = await db.OAuthClients
+            .AsNoTracking()
+            .FirstOrDefaultAsync(c => c.ClientId == req.ClientId && c.RevokedUtc == null, ct)
+            .ConfigureAwait(false);
+
+        if (client is null)
+        {
+            return AuthorizeValidationResult.Fail(StatusCodes.Status400BadRequest, "invalid_client", "Unknown or revoked client_id.");
+        }
+
+        var registeredUris = OAuthClientJsonHelper.DeserializeRedirectUris(client.RedirectUrisJson);
+        if (!RedirectUriValidator.IsExactRegisteredRedirectUri(req.RedirectUri, registeredUris))
+        {
+            return AuthorizeValidationResult.Fail(StatusCodes.Status400BadRequest, "invalid_request", "Redirect URI is not registered for this client.");
+        }
+
+        if (!RedirectUriValidator.TryValidateRedirectUri(
+                req.RedirectUri,
+                options.Auth.AllowedRedirectUriPatterns,
+                out var parsedRedirectUri,
+                out var redirectError) ||
+            parsedRedirectUri is null)
+        {
+            return AuthorizeValidationResult.Fail(StatusCodes.Status400BadRequest, "invalid_request", redirectError ?? "Redirect URI is not allowed.");
+        }
+
+        var baseUrl = ResolvePublicBaseUrl(options, boundPorts);
+        if (!TryResolveResourceProfile(req.Resource, baseUrl, out var profileSlug, out var resourceError))
+        {
+            return AuthorizeValidationResult.Fail(StatusCodes.Status400BadRequest, "invalid_target", resourceError ?? "Invalid resource parameter.");
+        }
+
+        var profileExists = await db.Profiles
+            .AsNoTracking()
+            .AnyAsync(p => p.Slug == profileSlug, ct)
+            .ConfigureAwait(false);
+
+        if (!profileExists)
+        {
+            return AuthorizeValidationResult.Fail(StatusCodes.Status400BadRequest, "invalid_target", $"Profile '{profileSlug}' was not found.");
+        }
+
+        if (!string.IsNullOrEmpty(client.AllowedProfileSlug) &&
+            !string.Equals(client.AllowedProfileSlug, profileSlug, StringComparison.Ordinal))
+        {
+            return AuthorizeValidationResult.Fail(StatusCodes.Status403Forbidden, "access_denied", "Client is not permitted to access this profile.");
+        }
+
+        return AuthorizeValidationResult.Ok(client, profileSlug, parsedRedirectUri);
+    }
+
+    public static bool TryResolveResourceProfile(
+        string? rawResource,
+        string publicBaseUrl,
+        out string profileSlug,
+        out string? error)
+    {
+        profileSlug = MuaraConstants.DefaultProfileSlug;
+        error = null;
+
+        if (string.IsNullOrWhiteSpace(rawResource))
+        {
+            return true;
+        }
+
+        if (!Uri.TryCreate(rawResource.Trim(), UriKind.Absolute, out var resourceUri) ||
+            !Uri.TryCreate(publicBaseUrl.Trim().TrimEnd('/'), UriKind.Absolute, out var baseUri))
+        {
+            error = "Resource must be a valid absolute URI.";
+            return false;
+        }
+
+        if (!string.IsNullOrEmpty(resourceUri.UserInfo) ||
+            !string.IsNullOrEmpty(resourceUri.Fragment) ||
+            !string.IsNullOrEmpty(resourceUri.Query))
+        {
+            error = "Resource URI must not contain userinfo, query, or fragment.";
+            return false;
+        }
+
+        var resourceOrigin = RedirectUriValidator.TryGetSafeCspOrigin(resourceUri);
+        var baseOrigin = RedirectUriValidator.TryGetSafeCspOrigin(baseUri);
+        if (resourceOrigin is null || baseOrigin is null ||
+            !string.Equals(resourceOrigin, baseOrigin, StringComparison.OrdinalIgnoreCase))
+        {
+            error = "Resource origin does not match gateway base URL.";
+            return false;
+        }
+
+        var basePath = baseUri.AbsolutePath.TrimEnd('/');
+        var resourcePath = resourceUri.AbsolutePath;
+        var expectedMcpPath = $"{basePath}/mcp";
+
+        if (string.Equals(resourcePath, expectedMcpPath, StringComparison.Ordinal))
+        {
+            profileSlug = MuaraConstants.DefaultProfileSlug;
+            return true;
+        }
+
+        var prefix = expectedMcpPath + "/";
+        if (resourcePath.StartsWith(prefix, StringComparison.Ordinal))
+        {
+            var segment = resourcePath[prefix.Length..];
+            if (!string.IsNullOrEmpty(segment) &&
+                !segment.Contains('/', StringComparison.Ordinal) &&
+                !string.Equals(segment, ".", StringComparison.Ordinal) &&
+                !string.Equals(segment, "..", StringComparison.Ordinal))
+            {
+                profileSlug = segment;
+                return true;
+            }
+        }
+
+        error = "Resource path must match /mcp or /mcp/{profile}.";
+        return false;
+    }
+
+    private static ClientCredentialsResult TryExtractClientCredentials(HttpRequest request, IFormCollection form)
+    {
+        var authValues = request.Headers.Authorization;
+        var hasBasic = false;
+        string? basicClientId = null;
+        string? basicClientSecret = null;
+
+        if (authValues.Count > 1)
+        {
+            return ClientCredentialsResult.Fail(StatusCodes.Status400BadRequest, "invalid_request", "Duplicate Authorization header.");
+        }
+
+        if (authValues.Count == 1)
+        {
+            var header = authValues[0] ?? string.Empty;
+            if (header.StartsWith("Basic ", StringComparison.OrdinalIgnoreCase))
+            {
+                hasBasic = true;
+                var encoded = header["Basic ".Length..].Trim();
+                try
+                {
+                    var decoded = Encoding.UTF8.GetString(Convert.FromBase64String(encoded));
+                    var sep = decoded.IndexOf(':');
+                    if (sep < 0)
+                    {
+                        return ClientCredentialsResult.Fail(StatusCodes.Status401Unauthorized, "invalid_client", "Malformed Basic credentials.");
+                    }
+
+                    basicClientId = Uri.UnescapeDataString(decoded[..sep].Replace("+", "%20", StringComparison.Ordinal));
+                    basicClientSecret = Uri.UnescapeDataString(decoded[(sep + 1)..].Replace("+", "%20", StringComparison.Ordinal));
+                }
+                catch
+                {
+                    return ClientCredentialsResult.Fail(StatusCodes.Status401Unauthorized, "invalid_client", "Malformed Basic credentials.");
+                }
+            }
+        }
+
+        var hasFormSecret = form.ContainsKey("client_secret");
+        if (hasBasic && hasFormSecret)
+        {
+            return ClientCredentialsResult.Fail(StatusCodes.Status400BadRequest, "invalid_request", "Multiple client authentication methods provided.");
+        }
+
+        var formClientId = form["client_id"].ToString();
+        var formClientSecret = hasFormSecret ? form["client_secret"].ToString() : null;
+
+        if (hasBasic)
+        {
+            if (!string.IsNullOrEmpty(formClientId) &&
+                !string.Equals(formClientId, basicClientId, StringComparison.Ordinal))
+            {
+                return ClientCredentialsResult.Fail(StatusCodes.Status400BadRequest, "invalid_request", "Conflicting client_id values.");
+            }
+
+            if (string.IsNullOrWhiteSpace(basicClientId))
+            {
+                return ClientCredentialsResult.Fail(StatusCodes.Status401Unauthorized, "invalid_client", "Missing client_id.");
+            }
+
+            return ClientCredentialsResult.Ok(basicClientId, basicClientSecret);
+        }
+
+        if (string.IsNullOrWhiteSpace(formClientId))
+        {
+            return ClientCredentialsResult.Fail(StatusCodes.Status401Unauthorized, "invalid_client", "Missing client_id.");
+        }
+
+        return ClientCredentialsResult.Ok(formClientId, formClientSecret);
+    }
+
+    private static bool ValidateClientSecret(OAuthClientEntity client, string? suppliedSecret)
+    {
+        if (client.ClientSecretHash is null)
+        {
+            // Public PKCE client must not present a non-empty secret.
+            return string.IsNullOrEmpty(suppliedSecret);
+        }
+
+        if (string.IsNullOrEmpty(suppliedSecret))
+        {
+            return false;
+        }
+
+        var suppliedHash = TokenCrypto.ComputeSha256Hex(suppliedSecret);
+        return TokenCrypto.FixedTimeEquals(suppliedHash, client.ClientSecretHash);
+    }
+
+    private static IResult RenderConsentHtml(
+        int statusCode,
+        HttpContext context,
+        string clientName,
+        string profileSlug,
+        Uri redirectUri,
+        AuthorizeRequest req,
+        string csrfNonce,
+        string? errorMessage)
+    {
+        var enc = HtmlEncoder.Default;
+        var safeRedirectOrigin = RedirectUriValidator.TryGetSafeCspOrigin(redirectUri);
+        var formAction = safeRedirectOrigin is null
+            ? "'self'"
+            : $"'self' {safeRedirectOrigin}";
+
+        context.Response.StatusCode = statusCode;
+        SetNoStoreHeaders(context.Response);
+        context.Response.Headers["Referrer-Policy"] = "same-origin";
+        context.Response.Headers["X-Content-Type-Options"] = "nosniff";
+        context.Response.Headers["X-Frame-Options"] = "DENY";
+        context.Response.Headers["Content-Security-Policy"] =
+            $"default-src 'none'; style-src 'unsafe-inline'; form-action {formAction}; frame-ancestors 'none'; base-uri 'none'";
+
+        var errorHtml = string.IsNullOrEmpty(errorMessage)
+            ? string.Empty
+            : $"<div class=\"err\" role=\"alert\">{enc.Encode(errorMessage)}</div>";
+
+        var html = $$"""
+            <!doctype html>
+            <html lang="en">
+            <head>
+              <meta charset="utf-8" />
+              <meta name="viewport" content="width=device-width, initial-scale=1" />
+              <title>Authorize Access — Muara</title>
+              <style>
+                * { box-sizing: border-box; }
+                body {
+                  margin: 0; min-height: 100vh; display: grid; place-items: center;
+                  background: #09090B; color: #F4F4F5;
+                  font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+                  padding: 16px;
+                }
+                .card {
+                  width: 100%; max-width: 420px; background: #18181B;
+                  border: 1px solid #27272A; border-radius: 12px; padding: 24px;
+                }
+                .brand { color: #38BDF8; font-weight: 600; font-size: 14px; letter-spacing: 0.04em; margin-bottom: 12px; }
+                h1 { margin: 0 0 8px; font-size: 20px; font-weight: 600; }
+                p { margin: 0 0 16px; font-size: 14px; color: #A1A1AA; line-height: 1.5; }
+                .meta {
+                  background: #09090B; border: 1px solid #27272A; border-radius: 8px;
+                  padding: 12px; font-size: 13px; margin-bottom: 16px;
+                }
+                .row { display: flex; justify-content: space-between; gap: 12px; padding: 4px 0; }
+                .lbl { color: #A1A1AA; }
+                .val { color: #F4F4F5; font-family: "JetBrains Mono", ui-monospace, monospace; word-break: break-all; text-align: right; }
+                label { display: block; font-size: 13px; color: #D4D4D8; margin-bottom: 6px; }
+                input[type="password"] {
+                  width: 100%; padding: 10px 12px; border-radius: 8px;
+                  border: 1px solid #3F3F46; background: #09090B; color: #F4F4F5;
+                  font-size: 14px; margin-bottom: 16px;
+                }
+                .err {
+                  background: rgba(239, 68, 68, 0.14); border: 1px solid #EF4444;
+                  color: #FCA5A5; border-radius: 8px; padding: 10px 12px;
+                  font-size: 13px; margin-bottom: 16px;
+                }
+                .actions { display: flex; gap: 10px; }
+                button {
+                  flex: 1; padding: 10px 14px; border-radius: 8px; font-size: 14px;
+                  font-weight: 600; cursor: pointer; border: 1px solid transparent;
+                }
+                .approve { background: #0EA5E9; color: #09090B; }
+                .deny { background: transparent; color: #D4D4D8; border-color: #3F3F46; }
+              </style>
+            </head>
+            <body>
+              <main class="card">
+                <div class="brand">MUARA</div>
+                <h1>Authorize Client Access</h1>
+                <p><strong>{{enc.Encode(clientName)}}</strong> is requesting access to your gateway profile.</p>
+                <div class="meta">
+                  <div class="row"><span class="lbl">Profile</span><span class="val">{{enc.Encode(profileSlug)}}</span></div>
+                  <div class="row"><span class="lbl">Redirect</span><span class="val">{{enc.Encode(safeRedirectOrigin ?? "")}}</span></div>
+                  <div class="row"><span class="lbl">Scope</span><span class="val">{{enc.Encode(ServerConstants.DefaultOAuthScope)}}</span></div>
+                </div>
+                {{errorHtml}}
+                <form method="post" action="/oauth/authorize" autocomplete="off">
+                  <input type="hidden" name="csrf_token" value="{{enc.Encode(csrfNonce)}}" />
+                  <input type="hidden" name="response_type" value="{{enc.Encode(req.ResponseType)}}" />
+                  <input type="hidden" name="client_id" value="{{enc.Encode(req.ClientId)}}" />
+                  <input type="hidden" name="redirect_uri" value="{{enc.Encode(req.RedirectUri)}}" />
+                  <input type="hidden" name="scope" value="{{enc.Encode(req.Scope)}}" />
+                  <input type="hidden" name="state" value="{{enc.Encode(req.State)}}" />
+                  <input type="hidden" name="code_challenge" value="{{enc.Encode(req.CodeChallenge)}}" />
+                  <input type="hidden" name="code_challenge_method" value="{{enc.Encode(req.CodeChallengeMethod)}}" />
+                  <input type="hidden" name="resource" value="{{enc.Encode(req.Resource)}}" />
+                  <label for="passphrase">Owner Passphrase</label>
+                  <input id="passphrase" name="passphrase" type="password" autofocus />
+                  <div class="actions">
+                    <button class="deny" type="submit" name="action" value="deny">Deny</button>
+                    <button class="approve" type="submit" name="action" value="approve">Approve</button>
+                  </div>
+                </form>
+              </main>
+            </body>
+            </html>
+            """;
+
+        return Results.Content(html, "text/html; charset=utf-8", statusCode: statusCode);
+    }
+
+    private static bool IsAllowedConsentOrigin(
+        HttpRequest request,
+        MuaraOptions options,
+        BoundPortsState boundPorts)
+    {
+        var originValues = request.Headers.Origin;
+        if (originValues.Count == 0)
+        {
+            return true;
+        }
+
+        if (!DualPortIsolationMiddleware.TryParseRequestHost(request.Headers.Host, out var host, out var port))
+        {
+            return false;
+        }
+
+        List<string> allowedOrigins = [];
+        if (!string.IsNullOrWhiteSpace(options.Host.PublicBaseUrl))
+        {
+            allowedOrigins.Add(ResolvePublicBaseUrl(options, boundPorts));
+        }
+
+        return DualPortIsolationMiddleware.IsAllowedOrigin(request, host, port, allowedOrigins);
+    }
+
+    private static CookieOptions BuildOAuthCsrfCookieOptions(HttpContext context) => new()
+    {
+        HttpOnly = true,
+        SameSite = SameSiteMode.Lax,
+        Secure = context.Request.IsHttps,
+        Path = "/oauth/authorize",
+        IsEssential = true
+    };
+
+    private static void ClearOAuthCsrfCookie(HttpContext context) =>
+        context.Response.Cookies.Delete(ServerConstants.OAuthCsrfCookieName, BuildOAuthCsrfCookieOptions(context));
+
+    private static void SetNoStoreHeaders(HttpResponse response)
+    {
+        response.Headers.CacheControl = "no-store";
+        response.Headers.Pragma = "no-cache";
+    }
+
+    private static IResult OAuthError(int statusCode, string error, string description) =>
+        Results.Json(new { error, error_description = description }, statusCode: statusCode);
+
+    private sealed record AuthorizeRequest(
+        string ResponseType,
+        string ClientId,
+        string RedirectUri,
+        string Scope,
+        string State,
+        string CodeChallenge,
+        string CodeChallengeMethod,
+        string Resource);
+
+    private sealed record AuthorizeValidationResult(
+        bool Success,
+        int StatusCode,
+        string? ErrorCode,
+        string? ErrorDescription,
+        OAuthClientEntity? Client,
+        string? ProfileSlug,
+        Uri? ParsedRedirectUri)
+    {
+        public static AuthorizeValidationResult Ok(OAuthClientEntity client, string profileSlug, Uri parsedRedirectUri) =>
+            new(true, StatusCodes.Status200OK, null, null, client, profileSlug, parsedRedirectUri);
+
+        public static AuthorizeValidationResult Fail(int statusCode, string errorCode, string description) =>
+            new(false, statusCode, errorCode, description, null, null, null);
+    }
+
+    private sealed record ClientCredentialsResult(
+        bool Success,
+        int StatusCode,
+        string? ErrorCode,
+        string? ErrorDescription,
+        string? ClientId,
+        string? ClientSecret)
+    {
+        public static ClientCredentialsResult Ok(string clientId, string? clientSecret) =>
+            new(true, StatusCodes.Status200OK, null, null, clientId, clientSecret);
+
+        public static ClientCredentialsResult Fail(int statusCode, string errorCode, string description) =>
+            new(false, statusCode, errorCode, description, null, null);
+    }
+}
