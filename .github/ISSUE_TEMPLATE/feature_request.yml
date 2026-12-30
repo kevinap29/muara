@@ -1,0 +1,32 @@
+name: Feature request
+description: Propose a new capability or enhancement for Muara
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for suggesting an improvement to **Muara**. Check the roadmap in `README.md` and `CHANGELOG.md` first to see what is already planned.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem statement
+      description: What problem or limitation are you hitting?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe the behavior, API, CLI, or UI change you would like.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Any workarounds or alternative designs you evaluated.
+  - type: textarea
+    id: security_scope
+    attributes:
+      label: Security & scope impact
+      description: Note any impact on dual-port isolation (`:8200` / `:8201`), OAuth 2.1, secret vault, SSRF policy, or DB-first SQLite schema.

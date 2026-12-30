@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a Security Vulnerability
+    url: https://github.com/kevinap29/muara/security/advisories/new
+    about: Please report security issues privately via GitHub Private Vulnerability Reporting. See SECURITY.md — never open public issues for vulnerabilities.
+  - name: Documentation & Deployment Guide
+    url: https://github.com/kevinap29/muara/blob/main/docs/DEPLOYMENT.md
+    about: Read the Docker Compose, Cloudflare Tunnel, and dual-port isolation setup guide before opening a bug report.
