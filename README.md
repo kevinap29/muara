@@ -120,6 +120,10 @@ Use `/mcp/{profile}` (for example `/mcp/ide`) to expose a scoped Virtual Profile
 - Architecture overview: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 - Security controls & invariants: [docs/SECURITY.md](docs/SECURITY.md)
 - VPS Docker & Tunnel deployment: [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)
+- Changelog & release history: [CHANGELOG.md](CHANGELOG.md)
+- Security vulnerability reporting: [SECURITY.md](SECURITY.md)
+- Contributing & versioning guide: [CONTRIBUTING.md](CONTRIBUTING.md)
+- Code of conduct: [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)
 - Contributor & agent rules: [AGENTS.md](AGENTS.md)
 
 ## License
