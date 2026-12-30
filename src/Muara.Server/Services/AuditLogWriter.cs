@@ -16,7 +16,8 @@ public sealed record AuditLogEntry(
     string Decision,
     string? ErrorCode,
     long DurationMs,
-    string Summary);
+    string Summary,
+    string? TransportType = null);
 
 public interface IAuditLogWriter
 {
@@ -51,6 +52,7 @@ public sealed class AuditLogWriter(
             ActorType = Truncate(string.IsNullOrWhiteSpace(entry.ActorType) ? ServerConstants.ActorTypes.Anonymous : entry.ActorType.Trim(), 32),
             ProfileSlug = TruncateNullable(entry.ProfileSlug, 64),
             UpstreamSlug = TruncateNullable(entry.UpstreamSlug, 64),
+            TransportType = NormalizeTransportType(entry.TransportType),
             ToolName = TruncateNullable(entry.ToolName, 200),
             Decision = Truncate(string.IsNullOrWhiteSpace(entry.Decision) ? ServerConstants.Decisions.Error : entry.Decision.Trim(), 16),
             ErrorCode = safeErrorCode,
@@ -84,6 +86,17 @@ public sealed class AuditLogWriter(
             entity.Summary);
 
         eventBroadcaster.Publish("audit_entry", dto);
+    }
+
+    private static string? NormalizeTransportType(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return null;
+        }
+
+        var trimmed = value.Trim();
+        return MuaraConstants.TransportTypes.All.Contains(trimmed) ? trimmed : null;
     }
 
     private static string Truncate(string value, int maxLength) =>

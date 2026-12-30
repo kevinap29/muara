@@ -33,10 +33,14 @@ public static class MuaraOptionsBinder
         var prevAllowedAdminHosts = target.Host.AllowedAdminHosts;
         var prevAllowedRedirectUriPatterns = target.Auth.AllowedRedirectUriPatterns;
         var prevAllowedOrigins = target.Auth.AllowedOrigins;
+        var prevAllowedStdioCommands = target.Security.AllowedStdioCommands;
+        var prevAllowedStdioWorkingDirs = target.Security.AllowedStdioWorkingDirs;
 
         target.Host.AllowedAdminHosts = [];
         target.Auth.AllowedRedirectUriPatterns = [];
         target.Auth.AllowedOrigins = [];
+        target.Security.AllowedStdioCommands = [];
+        target.Security.AllowedStdioWorkingDirs = [];
 
         section.Bind(target);
 
@@ -44,6 +48,8 @@ public static class MuaraOptionsBinder
         target.Security ??= new SecurityOptions();
         target.Proxy ??= new ProxyOptions();
         target.Auth ??= new AuthOptions();
+
+        var pathComparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
 
         target.Host.AllowedAdminHosts = BindStringListOrKeep(
             configuration,
@@ -62,6 +68,18 @@ public static class MuaraOptionsBinder
             section.GetSection(nameof(MuaraOptions.Auth)).GetSection(nameof(AuthOptions.AllowedOrigins)),
             prevAllowedOrigins,
             StringComparer.OrdinalIgnoreCase);
+
+        target.Security.AllowedStdioCommands = BindStringListOrKeep(
+            configuration,
+            section.GetSection(nameof(MuaraOptions.Security)).GetSection(nameof(SecurityOptions.AllowedStdioCommands)),
+            prevAllowedStdioCommands,
+            pathComparer);
+
+        target.Security.AllowedStdioWorkingDirs = BindStringListOrKeep(
+            configuration,
+            section.GetSection(nameof(MuaraOptions.Security)).GetSection(nameof(SecurityOptions.AllowedStdioWorkingDirs)),
+            prevAllowedStdioWorkingDirs,
+            pathComparer);
     }
 
     private static List<string> BindStringListOrKeep(

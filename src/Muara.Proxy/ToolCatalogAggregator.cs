@@ -26,7 +26,10 @@ public sealed class ToolCatalogAggregator(
         MuaraConstants.ErrorCodes.UpstreamTimeout,
         MuaraConstants.ErrorCodes.UpstreamProtocolError,
         MuaraConstants.ErrorCodes.SsrfBlocked,
-        MuaraConstants.ErrorCodes.SecretVaultError
+        MuaraConstants.ErrorCodes.SecretVaultError,
+        MuaraConstants.ErrorCodes.StdioDisabled,
+        MuaraConstants.ErrorCodes.StdioCommandBlocked,
+        MuaraConstants.ErrorCodes.InvalidWorkingDirectory
     };
 
     private readonly ConcurrentDictionary<string, IReadOnlyList<Tool>> _discoveredTools = new(StringComparer.Ordinal);
@@ -410,8 +413,15 @@ public sealed class ToolCatalogAggregator(
 
     private Result<UpstreamTarget> BuildTarget(UpstreamEntity entity)
     {
+        var isStdio = string.Equals(entity.TransportType, MuaraConstants.TransportTypes.Stdio, StringComparison.Ordinal);
         string? secretPlaintext = null;
-        if (!string.Equals(entity.AuthType, MuaraConstants.AuthTypes.None, StringComparison.Ordinal) &&
+        IReadOnlyList<string>? stdioArgs = null;
+        IReadOnlyDictionary<string, string>? stdioEnv = null;
+        IReadOnlyDictionary<string, string>? stdioSecretEnv = null;
+        string? envSecretFingerprint = null;
+
+        if (!isStdio &&
+            !string.Equals(entity.AuthType, MuaraConstants.AuthTypes.None, StringComparison.Ordinal) &&
             entity.EncryptedSecret is not null &&
             entity.SecretNonce is not null &&
             entity.SecretTag is not null)
@@ -431,12 +441,76 @@ public sealed class ToolCatalogAggregator(
             secretPlaintext = decrypted.Value;
         }
 
+        if (isStdio)
+        {
+            if (!UpstreamJsonHelper.TryDeserializeArgs(entity.StdioArgsJson, out stdioArgs))
+            {
+                return Result<UpstreamTarget>.Failure(
+                    MuaraConstants.ErrorCodes.ValidationFailed,
+                    "Stored stdio arguments metadata is corrupted.");
+            }
+
+            if (!UpstreamJsonHelper.TryDeserializeMap(entity.StdioEnvJson, out stdioEnv))
+            {
+                return Result<UpstreamTarget>.Failure(
+                    MuaraConstants.ErrorCodes.ValidationFailed,
+                    "Stored stdio environment metadata is corrupted.");
+            }
+
+            var hasAnyEnvEnvelope = entity.EncryptedEnvSecret is not null ||
+                                    entity.EnvSecretNonce is not null ||
+                                    entity.EnvSecretTag is not null;
+
+            if (hasAnyEnvEnvelope)
+            {
+                if (entity.EncryptedEnvSecret is null ||
+                    entity.EnvSecretNonce is null ||
+                    entity.EnvSecretTag is null)
+                {
+                    return Result<UpstreamTarget>.Failure(
+                        MuaraConstants.ErrorCodes.SecretVaultError,
+                        "Encrypted upstream environment secret envelope is incomplete.");
+                }
+
+                // Decrypt stdio secret env vars regardless of AuthType.
+                var decryptedEnv = secretVault.Decrypt(
+                    new EncryptedSecretEnvelope(
+                        entity.EncryptedEnvSecret,
+                        entity.EnvSecretNonce,
+                        entity.EnvSecretTag),
+                    AesGcmSecretVault.BuildUpstreamEnvSecretAad(entity.Id));
+
+                if (decryptedEnv.IsFailure)
+                {
+                    return Result<UpstreamTarget>.Failure(decryptedEnv.Error!);
+                }
+
+                if (!UpstreamJsonHelper.TryDeserializeMap(decryptedEnv.Value, out stdioSecretEnv))
+                {
+                    return Result<UpstreamTarget>.Failure(
+                        MuaraConstants.ErrorCodes.SecretVaultError,
+                        "Decrypted upstream environment secret payload is invalid.");
+                }
+
+                envSecretFingerprint = string.Concat(
+                    Convert.ToHexString(entity.EnvSecretTag),
+                    ":",
+                    Convert.ToHexString(entity.EnvSecretNonce));
+            }
+        }
+
         var fingerprintInput = string.Join(
             '|',
+            entity.TransportType,
             entity.Url,
             entity.AuthType,
             entity.AuthHeaderName ?? string.Empty,
             entity.SecretNonce is null ? string.Empty : Convert.ToHexString(entity.SecretNonce),
+            entity.StdioCommand ?? string.Empty,
+            entity.StdioArgsJson ?? string.Empty,
+            entity.StdioWorkingDir ?? string.Empty,
+            entity.StdioEnvJson ?? string.Empty,
+            envSecretFingerprint ?? string.Empty,
             entity.UpdatedUtc);
 
         var fingerprint = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(fingerprintInput)));
@@ -453,7 +527,14 @@ public sealed class ToolCatalogAggregator(
             entity.ToolPrefixMode,
             entity.DiscoveryTimeoutSec,
             entity.CallTimeoutSec,
-            fingerprint));
+            fingerprint,
+            entity.TransportType,
+            entity.StdioCommand,
+            stdioArgs,
+            entity.StdioWorkingDir,
+            stdioEnv,
+            stdioSecretEnv,
+            envSecretFingerprint));
     }
 
     private async Task<CallToolResult?> TryResolveUnavailableUpstreamErrorAsync(

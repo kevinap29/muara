@@ -14,11 +14,74 @@ public static class CliCommands
         Muara — self-hosted gateway with OAuth 2.1, dual-port isolation, and virtual profiles.
 
         Usage:
-          muara [serve]           Start the dual-port gateway (default command)
-          muara hash-passphrase   Generate a PBKDF2-SHA256 OwnerPassphraseHash from prompt or stdin
-          muara --version | -v    Print version and exit
-          muara --help | -h       Show this help text
+          muara [serve]                     Start the dual-port gateway (default command)
+          muara --stdio [--profile <slug>]  Start the gateway in local stdio MCP mode
+          muara hash-passphrase             Generate a PBKDF2-SHA256 OwnerPassphraseHash from prompt or stdin
+          muara --version | -v              Print version and exit
+          muara --help | -h                 Show this help text
         """;
+
+    public static bool IsStdioCommand(string[] args) =>
+        args.Length > 0 && string.Equals(args[0].Trim(), "--stdio", StringComparison.OrdinalIgnoreCase);
+
+    public static bool TryParseStdioArgs(string[] args, out string profileSlug, out string? errorMessage)
+    {
+        profileSlug = MuaraConstants.DefaultProfileSlug;
+        errorMessage = null;
+
+        if (!IsStdioCommand(args))
+        {
+            errorMessage = "Expected '--stdio' command.";
+            return false;
+        }
+
+        var profileSpecified = false;
+        for (var i = 1; i < args.Length; i++)
+        {
+            var token = args[i];
+            if (string.Equals(token, "--profile", StringComparison.OrdinalIgnoreCase))
+            {
+                if (profileSpecified)
+                {
+                    errorMessage = "Duplicate '--profile' argument.";
+                    return false;
+                }
+
+                if (i + 1 >= args.Length)
+                {
+                    errorMessage = "Missing value for '--profile'.";
+                    return false;
+                }
+
+                profileSlug = args[++i];
+                profileSpecified = true;
+            }
+            else if (token.StartsWith("--profile=", StringComparison.OrdinalIgnoreCase))
+            {
+                if (profileSpecified)
+                {
+                    errorMessage = "Duplicate '--profile' argument.";
+                    return false;
+                }
+
+                profileSlug = token["--profile=".Length..];
+                profileSpecified = true;
+            }
+            else
+            {
+                errorMessage = $"Unknown argument for '--stdio': {token}";
+                return false;
+            }
+
+            if (!ServerConstants.IsSafeProfileSlug(profileSlug) || ServerConstants.IsReservedProfileSlug(profileSlug))
+            {
+                errorMessage = "Invalid profile slug. Expected 1-64 lowercase alphanumeric characters, '-' or '_'.";
+                return false;
+            }
+        }
+
+        return true;
+    }
 
     public static int? TryExecute(string[] args) =>
         TryExecute(
@@ -45,6 +108,17 @@ public static class CliCommands
         var command = args[0].Trim();
         if (string.Equals(command, "serve", StringComparison.OrdinalIgnoreCase))
         {
+            return null;
+        }
+
+        if (string.Equals(command, "--stdio", StringComparison.OrdinalIgnoreCase))
+        {
+            if (!TryParseStdioArgs(args, out _, out var stdioError))
+            {
+                error.WriteLine(stdioError);
+                return 1;
+            }
+
             return null;
         }
 

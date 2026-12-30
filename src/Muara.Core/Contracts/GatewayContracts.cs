@@ -24,7 +24,14 @@ public sealed record UpstreamTarget(
     string ToolPrefixMode,
     int DiscoveryTimeoutSec,
     int CallTimeoutSec,
-    string ConfigFingerprint);
+    string ConfigFingerprint,
+    string TransportType = MuaraConstants.TransportTypes.StreamableHttp,
+    string? StdioCommand = null,
+    IReadOnlyList<string>? StdioArgs = null,
+    string? StdioWorkingDir = null,
+    IReadOnlyDictionary<string, string>? StdioEnv = null,
+    IReadOnlyDictionary<string, string>? StdioSecretEnv = null,
+    string? EnvSecretFingerprint = null);
 
 public sealed record UpstreamDiscoveryResult(
     bool Reachable,
@@ -96,7 +103,13 @@ public sealed record UpstreamDto(
     string HealthState,
     DateTimeOffset? LastCheckedUtc,
     string? LastError,
-    int DiscoveredToolCount);
+    int DiscoveredToolCount,
+    string TransportType = MuaraConstants.TransportTypes.StreamableHttp,
+    string? StdioCommand = null,
+    IReadOnlyList<string>? StdioArgs = null,
+    string? StdioWorkingDir = null,
+    IReadOnlyDictionary<string, string>? StdioEnv = null,
+    bool HasEnvSecrets = false);
 
 public sealed record ProfileDto(
     string Id,

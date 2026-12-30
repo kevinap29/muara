@@ -6,6 +6,14 @@ public sealed class UpstreamEntity
     public string Slug { get; set; } = string.Empty;
     public string DisplayName { get; set; } = string.Empty;
     public string Url { get; set; } = string.Empty;
+    public string TransportType { get; set; } = "streamable_http";
+    public string? StdioCommand { get; set; }
+    public string? StdioArgsJson { get; set; }
+    public string? StdioWorkingDir { get; set; }
+    public string? StdioEnvJson { get; set; }
+    public byte[]? EncryptedEnvSecret { get; set; }
+    public byte[]? EnvSecretNonce { get; set; }
+    public byte[]? EnvSecretTag { get; set; }
     public bool Enabled { get; set; } = true;
     public string AuthType { get; set; } = "none";
     public string? AuthHeaderName { get; set; }
@@ -67,6 +75,10 @@ public sealed class OAuthClientEntity
     public string? ClientSecretHash { get; set; }
     public string RedirectUrisJson { get; set; } = "[]";
     public string? AllowedProfileSlug { get; set; }
+    public bool IsDynamic { get; set; }
+    public string TokenEndpointAuthMethod { get; set; } = "none";
+    public string? ExpiresUtc { get; set; }
+    public string? ClientIpHash { get; set; }
     public string CreatedUtc { get; set; } = string.Empty;
     public string? RevokedUtc { get; set; }
 }
@@ -114,6 +126,7 @@ public sealed class AuditLogEntity
     public string ActorType { get; set; } = string.Empty;
     public string? ProfileSlug { get; set; }
     public string? UpstreamSlug { get; set; }
+    public string? TransportType { get; set; }
     public string? ToolName { get; set; }
     public string Decision { get; set; } = string.Empty;
     public string? ErrorCode { get; set; }

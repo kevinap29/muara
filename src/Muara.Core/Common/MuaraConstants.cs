@@ -14,6 +14,25 @@ public static class MuaraConstants
     public const int DefaultCallTimeoutSec = 60;
     public const int MaxDiscoveryTimeoutSec = 60;
     public const int MaxCallTimeoutSec = 600;
+    public const int DefaultStdioShutdownTimeoutSec = 5;
+    public const int MaxStdioShutdownTimeoutSec = 60;
+    public const int MaxStdioArgs = 64;
+    public const int MaxStdioArgLength = 1024;
+    public const int MaxStdioEnvVars = 64;
+    public const int MaxStdioStderrLines = 64;
+    public const int MaxStdioStderrLineBytes = 256;
+
+    public static class TransportTypes
+    {
+        public const string StreamableHttp = "streamable_http";
+        public const string Stdio = "stdio";
+
+        public static readonly IReadOnlySet<string> All = new HashSet<string>(StringComparer.Ordinal)
+        {
+            StreamableHttp,
+            Stdio
+        };
+    }
 
     public static class AuthTypes
     {
@@ -66,6 +85,11 @@ public static class MuaraConstants
         public const string ProfileNotFound = "PROFILE_NOT_FOUND";
         public const string ProfileScopeMismatch = "PROFILE_SCOPE_MISMATCH";
         public const string ToolNotFound = "TOOL_NOT_FOUND";
+        public const string DcrDisabled = "DCR_DISABLED";
+        public const string DcrQuotaExceeded = "DCR_QUOTA_EXCEEDED";
+        public const string StdioDisabled = "STDIO_DISABLED";
+        public const string StdioCommandBlocked = "STDIO_COMMAND_BLOCKED";
+        public const string InvalidWorkingDirectory = "INVALID_WORKING_DIRECTORY";
     }
 
     public static class TokenPrefixes

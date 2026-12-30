@@ -25,6 +25,14 @@ public sealed class MuaraDbContext(DbContextOptions<MuaraDbContext> options) : D
             entity.HasIndex(e => e.Slug).IsUnique();
             entity.Property(e => e.DisplayName).HasColumnName("display_name").IsRequired();
             entity.Property(e => e.Url).HasColumnName("url").IsRequired();
+            entity.Property(e => e.TransportType).HasColumnName("transport_type").IsRequired();
+            entity.Property(e => e.StdioCommand).HasColumnName("stdio_command");
+            entity.Property(e => e.StdioArgsJson).HasColumnName("stdio_args_json");
+            entity.Property(e => e.StdioWorkingDir).HasColumnName("stdio_working_dir");
+            entity.Property(e => e.StdioEnvJson).HasColumnName("stdio_env_json");
+            entity.Property(e => e.EncryptedEnvSecret).HasColumnName("encrypted_env_secret");
+            entity.Property(e => e.EnvSecretNonce).HasColumnName("env_secret_nonce");
+            entity.Property(e => e.EnvSecretTag).HasColumnName("env_secret_tag");
             entity.Property(e => e.Enabled).HasColumnName("enabled");
             entity.Property(e => e.AuthType).HasColumnName("auth_type").IsRequired();
             entity.Property(e => e.AuthHeaderName).HasColumnName("auth_header_name");
@@ -98,8 +106,13 @@ public sealed class MuaraDbContext(DbContextOptions<MuaraDbContext> options) : D
             entity.Property(e => e.ClientSecretHash).HasColumnName("client_secret_hash");
             entity.Property(e => e.RedirectUrisJson).HasColumnName("redirect_uris_json").IsRequired();
             entity.Property(e => e.AllowedProfileSlug).HasColumnName("allowed_profile_slug");
+            entity.Property(e => e.IsDynamic).HasColumnName("is_dynamic");
+            entity.Property(e => e.TokenEndpointAuthMethod).HasColumnName("token_endpoint_auth_method").IsRequired();
+            entity.Property(e => e.ExpiresUtc).HasColumnName("expires_utc");
+            entity.Property(e => e.ClientIpHash).HasColumnName("client_ip_hash");
             entity.Property(e => e.CreatedUtc).HasColumnName("created_utc").IsRequired();
             entity.Property(e => e.RevokedUtc).HasColumnName("revoked_utc");
+            entity.HasIndex(e => new { e.IsDynamic, e.ExpiresUtc, e.RevokedUtc }).HasDatabaseName("ix_oauth_clients_dynamic_exp");
         });
 
         modelBuilder.Entity<OAuthAuthCodeEntity>(entity =>
@@ -162,6 +175,7 @@ public sealed class MuaraDbContext(DbContextOptions<MuaraDbContext> options) : D
             entity.Property(e => e.ActorType).HasColumnName("actor_type").IsRequired();
             entity.Property(e => e.ProfileSlug).HasColumnName("profile_slug");
             entity.Property(e => e.UpstreamSlug).HasColumnName("upstream_slug");
+            entity.Property(e => e.TransportType).HasColumnName("transport_type");
             entity.Property(e => e.ToolName).HasColumnName("tool_name");
             entity.Property(e => e.Decision).HasColumnName("decision").IsRequired();
             entity.Property(e => e.ErrorCode).HasColumnName("error_code");

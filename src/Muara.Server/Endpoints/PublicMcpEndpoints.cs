@@ -1,7 +1,5 @@
-using System.Diagnostics;
 using System.Globalization;
 using System.Text.Json;
-using System.Text.RegularExpressions;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Routing;
@@ -22,11 +20,8 @@ namespace Muara.Server.Endpoints;
 
 public sealed record McpRequestAuthContext(string ActorType, string ProfileSlug, string RequestId);
 
-public static partial class PublicMcpEndpoints
+public static class PublicMcpEndpoints
 {
-    [GeneratedRegex(@"^[a-z0-9][a-z0-9_-]{0,63}$", RegexOptions.CultureInvariant)]
-    private static partial Regex SafeProfileSlugRegex();
-
     public static IApplicationBuilder UsePublicMcpAuth(this IApplicationBuilder app)
     {
         return app.Use(async (context, next) =>
@@ -46,7 +41,7 @@ public static partial class PublicMcpEndpoints
             var baseUrl = OAuthEndpoints.ResolvePublicBaseUrl(options, boundPorts);
             var resourceMetadataUrl =
                 string.Equals(profileSlug, MuaraConstants.DefaultProfileSlug, StringComparison.Ordinal) ||
-                !SafeProfileSlugRegex().IsMatch(profileSlug)
+                !ServerConstants.IsSafeProfileSlug(profileSlug)
                     ? $"{baseUrl}/.well-known/oauth-protected-resource"
                     : $"{baseUrl}/.well-known/oauth-protected-resource/mcp/{profileSlug}";
 
@@ -295,50 +290,17 @@ public static partial class PublicMcpEndpoints
             ? null
             : (IReadOnlyDictionary<string, JsonElement>)request.Params.Arguments;
 
-        var sw = Stopwatch.StartNew();
-        var result = await aggregator.CallToolAsync(profileSlug, toolName, args, ct).ConfigureAwait(false);
-        sw.Stop();
-
-        string? gatewayUpstream = null;
-        string? gatewayErrorCode = null;
-        var isGatewayError = McpErrorResultBuilder.IsGatewayError(result);
-        if (isGatewayError && result.StructuredContent is { ValueKind: JsonValueKind.Object } structured)
-        {
-            if (structured.TryGetProperty("upstream", out var upsProp) && upsProp.ValueKind == JsonValueKind.String)
-            {
-                gatewayUpstream = upsProp.GetString();
-            }
-
-            if (structured.TryGetProperty("errorCode", out var errProp) && errProp.ValueKind == JsonValueKind.String)
-            {
-                gatewayErrorCode = errProp.GetString();
-            }
-        }
-
-        var decision = result.IsError == true
-            ? ServerConstants.Decisions.Error
-            : ServerConstants.Decisions.Allow;
-
-        var summary = isGatewayError
-            ? $"Tool '{toolName}' failed with gateway error '{gatewayErrorCode ?? "UNKNOWN"}'."
-            : result.IsError == true
-                ? $"Tool '{toolName}' returned an upstream application error."
-                : $"Tool '{toolName}' executed successfully.";
-
-        await auditLogWriter.WriteAsync(
-            new AuditLogEntry(
-                authContext?.RequestId ?? httpContext?.TraceIdentifier ?? Guid.NewGuid().ToString("N"),
-                authContext?.ActorType ?? ServerConstants.ActorTypes.Anonymous,
-                profileSlug,
-                gatewayUpstream,
-                toolName,
-                decision,
-                gatewayErrorCode,
-                sw.ElapsedMilliseconds,
-                summary),
+        var dbContextFactory = services.GetService<IDbContextFactory<MuaraDbContext>>();
+        return await McpToolAuditHelper.InvokeAndAuditAsync(
+            aggregator,
+            auditLogWriter,
+            dbContextFactory,
+            authContext?.RequestId ?? httpContext?.TraceIdentifier ?? Guid.NewGuid().ToString("N"),
+            authContext?.ActorType ?? ServerConstants.ActorTypes.Anonymous,
+            profileSlug,
+            toolName,
+            args,
             ct).ConfigureAwait(false);
-
-        return result;
     }
 
     private static string ResolveProfileSlug(HttpContext? httpContext)
