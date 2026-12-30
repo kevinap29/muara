@@ -15,8 +15,8 @@
 ## Project Dependency Direction (Zero Circular References)
 - `src/Muara.Core` — **Leaf project.** Zero references to `Muara.Proxy` or `Muara.Server`.
 - `src/Muara.Proxy` — References `Muara.Core` only.
-- `src/Muara.Server` — Composition root (implemented — PR 2); references `Muara.Core` and `Muara.Proxy`. CLI: `serve` (requires `Muara__Security__OwnerPassphraseHash`), `hash-passphrase`, `--version`.
-- `tests/Muara.Tests` — xUnit suite.
+- `src/Muara.Server` — Composition root (`serve`/`hash-passphrase`/`--version`, embedded Svelte 5 UI from `frontend/` via `MUARA001` guard).
+- `tests/Muara.Tests` — xUnit suite (`75` tests covering Core, Proxy, Server, Embedded UI).
 
 ## Security Invariants
 - **Dual-Port Isolation:** `:8200` public MCP/OAuth/healthz explicit allowlist only (hard 404 on `/`, `/dashboard`, `/admin/*`); `127.0.0.1:8201` localhost-only Admin UI/API/SSE with mandatory Admin Passphrase login + CSRF. Set `Muara__Host__TrustProxyHeaders=true` behind HTTPS reverse proxies.
@@ -27,10 +27,12 @@
 
 ## Build & Test Commands
 ```powershell
+npm --prefix frontend run check; npm --prefix frontend run build
 dotnet build Muara.slnx
 dotnet test Muara.slnx --no-build
 ```
 
 ## Docs
-- Architecture & 3-PR roadmap: `docs/ARCHITECTURE.md`
+- Architecture & roadmap: `docs/ARCHITECTURE.md`
 - Security controls & invariants: `docs/SECURITY.md`
+- VPS Docker & Tunnel deployment: `docs/DEPLOYMENT.md`

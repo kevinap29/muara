@@ -1,4 +1,4 @@
-# Muara — Architecture Overview (`v0.1.0` — PR 1 & PR 2 Complete)
+# Muara — Architecture Overview (`v0.1.0` — Complete)
 
 **Muara** is a self-hosted, single-binary, zero-IdP MCP gateway built on `.NET 10` (`net10.0`) and DB-first SQLite WAL. It unifies 24/7 VPS upstreams and intermittent local upstreams behind one OAuth 2.1 entry point and Virtual Profiles (`/mcp`, `/mcp/{profile}`).
 
@@ -16,7 +16,8 @@ src/Muara.Proxy     (references Muara.Core only)
 src/Muara.Server    (Implemented — PR 2: dual-port Kestrel, OAuth 2.1, PATs, Admin API, SSE, CLI)
 
 tests/Muara.Tests   (xUnit unit & in-memory Kestrel Streamable HTTP integration tests)
-frontend/           (PR 3: Svelte 5 Runes + Tailwind v4 + Vite 8 -> src/Muara.Server/wwwroot/)
+frontend/           (Implemented — PR 3: Svelte 5 Runes + Tailwind v4 + Vite 8 Rolldown -> embedded src/Muara.Server/wwwroot/)
+deploy/             (Implemented — PR 3: 3-stage non-root Dockerfile 10001:10001 + docker-compose.yml + .env.example)
 db/migrations/      (DB-first idempotent SQLite schema: 001_init.sql)
 ```
 
@@ -41,7 +42,8 @@ db/migrations/      (DB-first idempotent SQLite schema: 001_init.sql)
 - **CLI & Host (`Program.cs`, `MuaraHostBuilder.cs`, `Cli/`):** `muara --version`, `muara hash-passphrase` (PBKDF2-HMAC-SHA256, `310_000` iterations, masked/stdin, exits **before** DB/`master.key`), and `muara serve` (fail-closed on missing/invalid `OwnerPassphraseHash`, `PublicPort != AdminPort`, `1 MiB` body cap, `AddServerHeader = false`).
 - **Dual-Port Isolation & Middleware Order:** `CaptureDirectPeer` -> conditional `UseForwardedHeaders` (`TrustProxyHeaders == true`, `.NET 10` `KnownIPNetworks`, loopback `KnownProxies`, `ForwardLimit = 2`) -> `DualPortIsolationMiddleware` (public `:8200` explicit default-deny allowlist; admin `127.0.0.1:8201` `Host` allowlist + `Sec-Fetch-Site` + `Origin` + disjoint `404` on `/mcp|/oauth|/.well-known`) -> `AdminSessionAuthMiddleware` -> `UsePublicMcpAuth` -> endpoints.
 - **Public Streamable HTTP & Auth:** Single `app.MapMcp("/mcp/{profile?}")` (`Stateless = false`, `PerSessionExecutionContext = false`, `EnableLegacySse = false`, `IdleTimeout = 30m`, `MaxIdleSessionCount = 200`); `McpSessionRegistry` (cross-profile `Mcp-Session-Id` guard, lazy `McpServer` registration, idle eviction, non-blocking `CatalogChanged` -> `ToolListChangedNotification`); RFC 9728 + RFC 8414 (exact `issuer` + `S256`), `/oauth/authorize` (passphrase consent, `Referrer-Policy: same-origin`, scoped `form-action` CSP, CSRF), `/oauth/token` (PKCE `S256`, atomic auth-code consume, refresh family revocation, dual-auth reject), `/oauth/revoke` (RFC 7009); flexible/pinned `mur_live_*` PATs (`403 PROFILE_SCOPE_MISMATCH`, 60s `last_used_utc` throttle).
-- **Admin API, SSE & Probes:** `/admin/api/{auth,overview,upstreams,profiles,pats,oauth-clients,audit,events}` (reserved profile slugs `sse`/`message`, atomic profile delete + token/code revoke, minimal `GET /` placeholder until PR 3 Svelte 5 SPA); SSE via `TypedResults.ServerSentEvents` (cap `32` total / `8` per session, `X-Accel-Buffering: no`, `20s` heartbeat, logout disconnect); `UpstreamHealthProbeService` polling + hourly retention pruning (`oauth_auth_codes` >1d, `admin_sessions` >7d, `audit_logs` >30d).
+- **Admin API, SSE & Probes:** `/admin/api/{auth,overview,upstreams,profiles,pats,oauth-clients,audit,events}` (reserved profile slugs `sse`/`message`, atomic profile delete + token/code revoke); SSE via `TypedResults.ServerSentEvents` (cap `32` total / `8` per session, `X-Accel-Buffering: no`, `20s` heartbeat, logout disconnect); `UpstreamHealthProbeService` polling + hourly retention pruning (`oauth_auth_codes` >1d, `admin_sessions` >7d, `audit_logs` >30d).
+- **Embedded Operator Dashboard (`AdminUiAssets.cs`, `frontend/`):** Standalone Svelte 5.63+ Runes + Tailwind CSS v4 + Vite 8 Rolldown SPA (`codeSplitting: false`, `cssCodeSplit: false`, `strip-crossorigin`) compiled deterministically into 3 `.gitignored` embedded files (`index.html`, `css/app.css`, `js/app.js`) guarded by MSBuild `VerifyEmbeddedAdminUi` (`MUARA001`). `GET /` serves per-request CSPRNG CSP nonces + `?v=` cache-busting; `GET /assets/{*path}` allowlists strictly those 2 assets (hard `404` on misses and on `:8200`). 5 tabs (`Overview`, `Upstreams`, `Profiles`, `Auth & Connectors`, `Live Audit`) with `<svelte:boundary>`, `{@attach}` `<dialog>`s, and `Object.create(null)` SSE `audit_entry` deduplication (cap `200`).
 
 ## Locked `v0.1.0` Structured Error Codes
 - `UPSTREAM_OFFLINE`, `UPSTREAM_PAUSED`, `UPSTREAM_TIMEOUT`, `UPSTREAM_PROTOCOL_ERROR`
@@ -50,5 +52,5 @@ db/migrations/      (DB-first idempotent SQLite schema: 001_init.sql)
 
 ## 3-PR `v0.1.0` Roadmap
 1. **PR 1 (`feat/v0.1-core-proxy-profiles-and-vault` — MERGED):** Repo scaffold, DB-first SQLite WAL (`001_init.sql`), leaf `Muara.Core`, `AesGcmSecretVault`, `Muara.Proxy`, and xUnit + in-memory Kestrel integration tests.
-2. **PR 2 (`feat/v0.1-dual-port-oauth21-and-admin-api` — IMPLEMENTED):** `Muara.Server` dual-port Kestrel (`:8200` public MCP/OAuth/healthz vs `127.0.0.1:8201` Admin UI/API/SSE), static OAuth 2.1 clients + PKCE `S256` + refresh family rotation, flexible/pinned PATs, rate limiter/CSP/Origin/XFF guards, CLI (`serve`, `hash-passphrase`, `--version`), and SHA-pinned `ci.yml`.
-3. **PR 3 (`feat/v0.1-operator-dashboard-and-docker-vps`):** Embedded Svelte 5 + Tailwind v4 + Vite 8 Operator Dashboard (5 tabs: Overview, Upstreams, Profiles, Auth & Connectors, Live Audit), non-root `deploy/Dockerfile` (`10001:10001`) + `docker-compose.yml`, and live VPS smoke test.
+2. **PR 2 (`feat/v0.1-dual-port-oauth21-and-admin-api` — MERGED):** `Muara.Server` dual-port Kestrel (`:8200` public MCP/OAuth/healthz vs `127.0.0.1:8201` Admin UI/API/SSE), static OAuth 2.1 clients + PKCE `S256` + refresh family rotation, flexible/pinned PATs, rate limiter/CSP/Origin/XFF guards, CLI (`serve`, `hash-passphrase`, `--version`), and SHA-pinned `ci.yml`.
+3. **PR 3 (`feat/v0.1-operator-dashboard-and-docker-vps` — IMPLEMENTED):** Embedded Svelte 5 + Tailwind v4 + Vite 8 Operator Dashboard (5 tabs: Overview, Upstreams, Profiles, Auth & Connectors, Live Audit), `VerifyEmbeddedAdminUi` (`MUARA001`), non-root `deploy/Dockerfile` (`10001:10001`) + `docker-compose.yml` + `docs/DEPLOYMENT.md`, and 4-job SHA-pinned `ci.yml` (`build-admin-ui`, `build-and-test`, `docker-smoke`, `secret-scan`).

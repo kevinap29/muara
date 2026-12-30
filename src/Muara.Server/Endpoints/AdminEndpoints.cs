@@ -29,7 +29,8 @@ public static class AdminEndpoints
 
     public static IEndpointRouteBuilder MapAdminEndpoints(this IEndpointRouteBuilder endpoints)
     {
-        endpoints.MapGet("/", HandleAdminRootPlaceholder);
+        endpoints.MapGet("/", HandleAdminRoot);
+        endpoints.MapGet("/assets/{*path}", HandleAdminAsset);
 
         var api = endpoints.MapGroup("/admin/api");
 
@@ -67,44 +68,33 @@ public static class AdminEndpoints
         return endpoints;
     }
 
-    private static IResult HandleAdminRootPlaceholder(HttpContext context)
+    private static IResult HandleAdminRoot(HttpContext context)
     {
-        context.Response.Headers["Content-Security-Policy"] =
-            "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'";
+        var nonce = TokenCrypto.GenerateBase64Url(16);
+        var headers = context.Response.Headers;
+        headers.CacheControl = "no-store";
+        headers.Pragma = "no-cache";
+        headers.XContentTypeOptions = "nosniff";
+        headers.XFrameOptions = "DENY";
+        headers["Referrer-Policy"] = "same-origin";
+        headers["Content-Security-Policy"] =
+            $"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 
-        const string html = """
-            <!doctype html>
-            <html lang="en">
-            <head>
-              <meta charset="utf-8" />
-              <meta name="viewport" content="width=device-width, initial-scale=1" />
-              <title>Muara — Admin</title>
-              <style>
-                body {
-                  margin: 0; min-height: 100vh; display: grid; place-items: center;
-                  background: #09090B; color: #F4F4F5;
-                  font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-                }
-                .card {
-                  max-width: 480px; background: #18181B; border: 1px solid #27272A;
-                  border-radius: 12px; padding: 24px;
-                }
-                .brand { color: #38BDF8; font-weight: 600; font-size: 13px; letter-spacing: 0.05em; margin-bottom: 8px; }
-                h1 { margin: 0 0 8px; font-size: 20px; }
-                p { margin: 0; color: #A1A1AA; font-size: 14px; line-height: 1.5; }
-              </style>
-            </head>
-            <body>
-              <main class="card">
-                <div class="brand">MUARA</div>
-                <h1>Operator API Ready</h1>
-                <p>Admin API endpoints are active on this localhost-only port. The embedded operator dashboard UI mounts in the next release milestone.</p>
-              </main>
-            </body>
-            </html>
-            """;
+        return Results.Content(AdminUiAssets.RenderIndexHtml(nonce), "text/html; charset=utf-8");
+    }
 
-        return Results.Content(html, "text/html; charset=utf-8");
+    private static IResult HandleAdminAsset(string? path, HttpContext context)
+    {
+        if (!AdminUiAssets.TryGetAsset(path, out var bytes, out var contentType))
+        {
+            return Results.NotFound();
+        }
+
+        var headers = context.Response.Headers;
+        headers.XContentTypeOptions = "nosniff";
+        headers.CacheControl = "private, max-age=300";
+
+        return Results.Bytes(bytes, contentType);
     }
 
     private static async Task<IResult> HandleLoginAsync(
