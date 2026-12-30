@@ -1,0 +1,71 @@
+namespace Muara.Server;
+
+public static class ServerConstants
+{
+    public const string AdminSessionCookieName = "muara_admin_session";
+    public const string OAuthCsrfCookieName = "muara_oauth_csrf";
+    public const string CsrfHeaderName = "X-Muara-CSRF";
+    public const string McpSessionIdHeaderName = "Mcp-Session-Id";
+    public const string CfConnectingIpHeaderName = "CF-Connecting-IP";
+
+    public const string ProfileSlugItemKey = "muara.profile_slug";
+    public const string AdminSessionItemKey = "muara.admin_session";
+    public const string AuthContextItemKey = "muara.auth_context";
+    public const string DirectPeerRemoteIpItemKey = "muara.direct_peer_ip";
+    public const string DirectPeerIsLoopbackItemKey = "muara.direct_peer_loopback";
+
+    public const string OAuthCodePrefix = "mur_code_";
+    public const string AdminSessionPrefix = "mur_sess_";
+    public const string DefaultOAuthClientName = "Default Local Client";
+    public const string DefaultOAuthScope = "mcp:tools";
+
+    public const int AuthCodeTtlSeconds = 120;
+    public const int MaxRequestBodyBytes = 1024 * 1024;
+    public const int MaxRateLimiterBuckets = 10_000;
+    public const int RateLimitWindowSeconds = 60;
+    public const int MaxSseTotalClients = 32;
+    public const int MaxSseClientsPerSession = 8;
+    public const int PatLastUsedThrottleSeconds = 60;
+    public const int TokenPrefixLength = 14;
+    public const int AuditSummaryMaxLength = 1024;
+    public const int MinHealthProbeIntervalSeconds = 5;
+
+    public static readonly IReadOnlySet<string> ReservedProfileSlugs = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+    {
+        "sse",
+        "message"
+    };
+
+    public static bool IsReservedProfileSlug(string? slug) =>
+        !string.IsNullOrWhiteSpace(slug) && ReservedProfileSlugs.Contains(slug.Trim());
+
+    public static class ErrorCodes
+    {
+        public const string Unauthorized = "UNAUTHORIZED";
+        public const string Forbidden = "FORBIDDEN";
+        public const string RateLimited = "RATE_LIMITED";
+        public const string CsrfInvalid = "CSRF_INVALID";
+        public const string InternalError = "INTERNAL_ERROR";
+    }
+
+    public static class ActorTypes
+    {
+        public const string Pat = "pat";
+        public const string OAuth = "oauth";
+        public const string Admin = "admin";
+        public const string Anonymous = "anonymous";
+    }
+
+    public static class Decisions
+    {
+        public const string Allow = "allow";
+        public const string Deny = "deny";
+        public const string Error = "error";
+    }
+
+    public static class TokenTypes
+    {
+        public const string Access = "access";
+        public const string Refresh = "refresh";
+    }
+}

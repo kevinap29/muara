@@ -2,7 +2,7 @@
 
 ## Brand & Identity
 - **Product Name:** **Muara** (strictly no `"MCP"` suffix in product name, UI headers, logos, or wordmarks).
-- **CLI & Tokens:** Binary `muara`; token prefixes `mur_live_*`, `mur_at_*`, `mur_rt_*`, `mur_sec_*`, `mur_client_*`.
+- **CLI & Tokens:** Binary `muara` (`Muara.Server` assembly in `v0.1.0`); token prefixes `mur_live_*`, `mur_at_*`, `mur_rt_*`, `mur_sec_*`, `mur_client_*`, `mur_code_*`, `mur_sess_*`.
 - **Visual System:** Obsidian Zinc (`#09090B`), Surface Charcoal (`#18181B`), Electric Sky (`#0EA5E9`), Glacier Blue (`#38BDF8`), Zinc 100 (`#F4F4F5`); typography `Inter` + `JetBrains Mono`.
 
 ## Stack & Architecture (Locked)
@@ -15,11 +15,11 @@
 ## Project Dependency Direction (Zero Circular References)
 - `src/Muara.Core` — **Leaf project.** Zero references to `Muara.Proxy` or `Muara.Server`.
 - `src/Muara.Proxy` — References `Muara.Core` only.
-- `src/Muara.Server` — Composition root (PR 2+); references `Muara.Core` and `Muara.Proxy`.
+- `src/Muara.Server` — Composition root (implemented — PR 2); references `Muara.Core` and `Muara.Proxy`. CLI: `serve` (requires `Muara__Security__OwnerPassphraseHash`), `hash-passphrase`, `--version`.
 - `tests/Muara.Tests` — xUnit suite.
 
 ## Security Invariants
-- **Dual-Port Isolation (PR 2):** `:8200` public MCP/OAuth/healthz only (hard 404 on `/dashboard` & `/admin/*`); `127.0.0.1:8201` localhost-only Admin UI/API with mandatory Admin Passphrase login.
+- **Dual-Port Isolation:** `:8200` public MCP/OAuth/healthz explicit allowlist only (hard 404 on `/`, `/dashboard`, `/admin/*`); `127.0.0.1:8201` localhost-only Admin UI/API/SSE with mandatory Admin Passphrase login + CSRF. Set `Muara__Host__TrustProxyHeaders=true` behind HTTPS reverse proxies.
 - **Secret Vault:** Upstream secrets encrypted at-rest in SQLite using `AES-256-GCM` (env master key override or auto-generated `/data/master.key` `0600`). Never return plaintext secrets after save.
 - **Outbound SSRF & Redirect Safety:** Permanently block non-`http`/`https`, `169.254.0.0/16`, `fe80::/10`, and set `AllowAutoRedirect = false`. Loopback/private ranges require explicit `AllowPrivateNetworkUpstreams = true`.
 - **Redaction & Errors:** Scrub `Bearer`, `mur_*`, `haspra_*`, `vlt_*`, and `PRIVATE KEY` via `IOutputRedactor`. Never expose raw `ex.Message` in HTTP/MCP/audit responses.

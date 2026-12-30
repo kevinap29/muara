@@ -11,6 +11,7 @@
   <ItemGroup>
     <ProjectReference Include="..\..\src\Muara.Core\Muara.Core.csproj" />
     <ProjectReference Include="..\..\src\Muara.Proxy\Muara.Proxy.csproj" />
+    <ProjectReference Include="..\..\src\Muara.Server\Muara.Server.csproj" />
   </ItemGroup>
 
   <ItemGroup>

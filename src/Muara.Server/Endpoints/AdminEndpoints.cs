@@ -1,0 +1,760 @@
+using System.Diagnostics;
+using System.Globalization;
+using System.Net.ServerSentEvents;
+using System.Runtime.CompilerServices;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Routing;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
+using Muara.Core.Common;
+using Muara.Core.Contracts;
+using Muara.Core.Data;
+using Muara.Core.Features.Profiles;
+using Muara.Core.Features.Upstreams;
+using Muara.Core.Mediator;
+using Muara.Server.Features.Audit;
+using Muara.Server.Features.Auth;
+using Muara.Server.Security;
+using Muara.Server.Services;
+
+namespace Muara.Server.Endpoints;
+
+public static class AdminEndpoints
+{
+    private static readonly DateTimeOffset ProcessStartUtc = DateTimeOffset.UtcNow;
+    private static readonly TimeSpan SseHeartbeatInterval = TimeSpan.FromSeconds(20);
+
+    public static IEndpointRouteBuilder MapAdminEndpoints(this IEndpointRouteBuilder endpoints)
+    {
+        endpoints.MapGet("/", HandleAdminRootPlaceholder);
+
+        var api = endpoints.MapGroup("/admin/api");
+
+        api.MapPost("/auth/login", HandleLoginAsync);
+        api.MapPost("/auth/logout", HandleLogoutAsync);
+        api.MapGet("/auth/session", HandleGetSessionAsync);
+
+        api.MapGet("/overview", HandleGetOverviewAsync);
+
+        api.MapGet("/upstreams", HandleGetUpstreamsAsync);
+        api.MapPost("/upstreams", HandleCreateUpstreamAsync);
+        api.MapPut("/upstreams/{slug}", HandleUpdateUpstreamAsync);
+        api.MapPatch("/upstreams/{slug}/toggle", HandleToggleUpstreamAsync);
+        api.MapPost("/upstreams/{slug}/refresh", HandleRefreshUpstreamAsync);
+        api.MapPost("/upstreams/refresh", HandleRefreshAllUpstreamsAsync);
+        api.MapDelete("/upstreams/{slug}", HandleDeleteUpstreamAsync);
+
+        api.MapGet("/profiles", HandleGetProfilesAsync);
+        api.MapPost("/profiles", HandleCreateProfileAsync);
+        api.MapPut("/profiles/{slug}", HandleUpdateProfileAsync);
+        api.MapDelete("/profiles/{slug}", HandleDeleteProfileAsync);
+
+        api.MapGet("/pats", HandleListPatsAsync);
+        api.MapPost("/pats", HandleCreatePatAsync);
+        api.MapPost("/pats/{id}/revoke", HandleRevokePatAsync);
+
+        api.MapGet("/oauth-clients", HandleListOAuthClientsAsync);
+        api.MapPost("/oauth-clients", HandleCreateOAuthClientAsync);
+        api.MapPost("/oauth-clients/{clientId}/rotate-secret", HandleRotateOAuthClientSecretAsync);
+        api.MapPost("/oauth-clients/{clientId}/revoke", HandleRevokeOAuthClientAsync);
+
+        api.MapGet("/audit", HandleGetAuditLogsAsync);
+        api.MapGet("/events", HandleSseEvents);
+
+        return endpoints;
+    }
+
+    private static IResult HandleAdminRootPlaceholder(HttpContext context)
+    {
+        context.Response.Headers["Content-Security-Policy"] =
+            "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'";
+
+        const string html = """
+            <!doctype html>
+            <html lang="en">
+            <head>
+              <meta charset="utf-8" />
+              <meta name="viewport" content="width=device-width, initial-scale=1" />
+              <title>Muara — Admin</title>
+              <style>
+                body {
+                  margin: 0; min-height: 100vh; display: grid; place-items: center;
+                  background: #09090B; color: #F4F4F5;
+                  font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+                }
+                .card {
+                  max-width: 480px; background: #18181B; border: 1px solid #27272A;
+                  border-radius: 12px; padding: 24px;
+                }
+                .brand { color: #38BDF8; font-weight: 600; font-size: 13px; letter-spacing: 0.05em; margin-bottom: 8px; }
+                h1 { margin: 0 0 8px; font-size: 20px; }
+                p { margin: 0; color: #A1A1AA; font-size: 14px; line-height: 1.5; }
+              </style>
+            </head>
+            <body>
+              <main class="card">
+                <div class="brand">MUARA</div>
+                <h1>Operator API Ready</h1>
+                <p>Admin API endpoints are active on this localhost-only port. The embedded operator dashboard UI mounts in the next release milestone.</p>
+              </main>
+            </body>
+            </html>
+            """;
+
+        return Results.Content(html, "text/html; charset=utf-8");
+    }
+
+    private static async Task<IResult> HandleLoginAsync(
+        LoginRequest? body,
+        HttpContext context,
+        IMediator mediator,
+        AuthRateLimiter rateLimiter,
+        IAuditLogWriter auditLogWriter,
+        IOptions<MuaraOptions> options,
+        CancellationToken ct)
+    {
+        var ipKey = ClientIpResolver.ResolveClientIpKey(context, options.Value.Host);
+        if (!rateLimiter.TryReserveAttempt(ipKey, out var retryAfter))
+        {
+            context.Response.Headers.RetryAfter = retryAfter.ToString(CultureInfo.InvariantCulture);
+            return ErrorResult(StatusCodes.Status429TooManyRequests, ServerConstants.ErrorCodes.RateLimited, "Too many failed attempts.");
+        }
+
+        var result = await mediator.SendAsync(new AdminLoginCommand(body?.Passphrase ?? string.Empty), ct).ConfigureAwait(false);
+        if (result.IsFailure)
+        {
+            await auditLogWriter.WriteAsync(new AuditLogEntry(
+                context.TraceIdentifier,
+                ServerConstants.ActorTypes.Admin,
+                ProfileSlug: null,
+                UpstreamSlug: null,
+                ToolName: null,
+                ServerConstants.Decisions.Deny,
+                ServerConstants.ErrorCodes.Unauthorized,
+                0,
+                "Admin login rejected."), ct).ConfigureAwait(false);
+
+            if (rateLimiter.IsRateLimited(ipKey, out var retryNow))
+            {
+                context.Response.Headers.RetryAfter = retryNow.ToString(CultureInfo.InvariantCulture);
+                return ErrorResult(StatusCodes.Status429TooManyRequests, ServerConstants.ErrorCodes.RateLimited, "Too many failed attempts.");
+            }
+
+            return MapError(result.Error!);
+        }
+
+        rateLimiter.Reset(ipKey);
+        var login = result.Value!;
+        context.Response.Cookies.Append(
+            ServerConstants.AdminSessionCookieName,
+            login.SessionToken,
+            BuildAdminCookieOptions(context, login.Session.ExpiresUtc));
+
+        await auditLogWriter.WriteAsync(new AuditLogEntry(
+            context.TraceIdentifier,
+            ServerConstants.ActorTypes.Admin,
+            ProfileSlug: null,
+            UpstreamSlug: null,
+            ToolName: null,
+            ServerConstants.Decisions.Allow,
+            ErrorCode: null,
+            0,
+            "Admin session created."), ct).ConfigureAwait(false);
+
+        return Results.Ok(login.Session);
+    }
+
+    private static async Task<IResult> HandleLogoutAsync(
+        HttpContext context,
+        IMediator mediator,
+        CancellationToken ct)
+    {
+        var session = GetAdminSession(context);
+        if (session is not null)
+        {
+            await mediator.SendAsync(new AdminLogoutCommand(session.SessionHash), ct).ConfigureAwait(false);
+        }
+
+        context.Response.Cookies.Delete(
+            ServerConstants.AdminSessionCookieName,
+            BuildAdminCookieOptions(context, expiresUtc: null));
+
+        return Results.NoContent();
+    }
+
+    private static async Task<IResult> HandleGetSessionAsync(
+        HttpContext context,
+        IMediator mediator,
+        CancellationToken ct)
+    {
+        var session = GetAdminSession(context);
+        if (session is null)
+        {
+            return ErrorResult(StatusCodes.Status401Unauthorized, ServerConstants.ErrorCodes.Unauthorized, "Authentication required.");
+        }
+
+        var result = await mediator.SendAsync(new GetCurrentAdminSessionQuery(session.SessionHash), ct).ConfigureAwait(false);
+        return result.IsSuccess ? Results.Ok(result.Value) : MapError(result.Error!);
+    }
+
+    private static async Task<IResult> HandleGetOverviewAsync(
+        IDbContextFactory<MuaraDbContext> dbContextFactory,
+        IUpstreamCircuitBreaker circuitBreaker,
+        IToolCatalogAggregator catalogAggregator,
+        IOptions<MuaraOptions> options,
+        BoundPortsState boundPorts,
+        CancellationToken ct)
+    {
+        await using var db = await dbContextFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
+        var upstreams = await db.Upstreams
+            .AsNoTracking()
+            .Select(u => new { u.Slug, u.Enabled, u.HealthState })
+            .ToListAsync(ct)
+            .ConfigureAwait(false);
+
+        int online = 0, degraded = 0, offline = 0, paused = 0, totalTools = 0;
+        foreach (var upstream in upstreams)
+        {
+            if (!upstream.Enabled)
+            {
+                paused++;
+                continue;
+            }
+
+            totalTools += catalogAggregator.GetDiscoveredToolCount(upstream.Slug);
+            var snap = circuitBreaker.GetSnapshot(upstream.Slug);
+            var state = !string.Equals(snap.HealthState, MuaraConstants.HealthStates.Unknown, StringComparison.Ordinal)
+                ? snap.HealthState
+                : upstream.HealthState;
+
+            switch (state)
+            {
+                case MuaraConstants.HealthStates.Online:
+                    online++;
+                    break;
+                case MuaraConstants.HealthStates.Degraded:
+                    degraded++;
+                    break;
+                case MuaraConstants.HealthStates.Offline:
+                    offline++;
+                    break;
+            }
+        }
+
+        var now = DateTimeOffset.UtcNow;
+        var profilesCount = await db.Profiles.AsNoTracking().CountAsync(ct).ConfigureAwait(false);
+        var patRows = await db.Pats
+            .AsNoTracking()
+            .Where(p => p.RevokedUtc == null)
+            .Select(p => p.ExpiresUtc)
+            .ToListAsync(ct)
+            .ConfigureAwait(false);
+        var activePatsCount = patRows.Count(exp =>
+            exp is null ||
+            (DateTimeOffset.TryParse(exp, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var dto) && dto > now));
+
+        var activeOAuthClientsCount = await db.OAuthClients
+            .AsNoTracking()
+            .CountAsync(c => c.RevokedUtc == null, ct)
+            .ConfigureAwait(false);
+
+        var opts = options.Value;
+        var uptimeSeconds = (long)Math.Max(0, (now - ProcessStartUtc).TotalSeconds);
+
+        return Results.Ok(new
+        {
+            version = MuaraVersion.Current,
+            uptimeSeconds,
+            publicPort = boundPorts.PublicPort > 0 ? boundPorts.PublicPort : opts.Host.PublicPort,
+            adminPort = boundPorts.AdminPort > 0 ? boundPorts.AdminPort : opts.Host.AdminPort,
+            publicBaseUrl = OAuthEndpoints.ResolvePublicBaseUrl(opts, boundPorts),
+            upstreamsTotal = upstreams.Count,
+            upstreamsOnline = online,
+            upstreamsDegraded = degraded,
+            upstreamsOffline = offline,
+            upstreamsPaused = paused,
+            profilesCount,
+            activePatsCount,
+            activeOAuthClientsCount,
+            totalTools,
+            allowPrivateNetworkUpstreams = opts.Security.AllowPrivateNetworkUpstreams
+        });
+    }
+
+    private static async Task<IResult> HandleGetUpstreamsAsync(IMediator mediator, CancellationToken ct)
+    {
+        var result = await mediator.SendAsync(new GetUpstreamsQuery(), ct).ConfigureAwait(false);
+        return result.IsSuccess ? Results.Ok(result.Value) : MapError(result.Error!);
+    }
+
+    private static async Task<IResult> HandleCreateUpstreamAsync(
+        UpsertUpstreamCommand body,
+        IMediator mediator,
+        AdminEventBroadcaster eventBroadcaster,
+        CancellationToken ct)
+    {
+        var result = await mediator.SendAsync(body, ct).ConfigureAwait(false);
+        if (result.IsFailure)
+        {
+            return MapError(result.Error!);
+        }
+
+        eventBroadcaster.Publish("upstream_health", new { slug = result.Value!.Slug, healthState = result.Value.HealthState });
+        return Results.Ok(result.Value);
+    }
+
+    private static async Task<IResult> HandleUpdateUpstreamAsync(
+        string slug,
+        UpsertUpstreamCommand body,
+        IMediator mediator,
+        AdminEventBroadcaster eventBroadcaster,
+        CancellationToken ct)
+    {
+        var cmd = body with { Slug = slug };
+        var result = await mediator.SendAsync(cmd, ct).ConfigureAwait(false);
+        if (result.IsFailure)
+        {
+            return MapError(result.Error!);
+        }
+
+        eventBroadcaster.Publish("upstream_health", new { slug = result.Value!.Slug, healthState = result.Value.HealthState });
+        return Results.Ok(result.Value);
+    }
+
+    private static async Task<IResult> HandleToggleUpstreamAsync(
+        string slug,
+        ToggleUpstreamRequest body,
+        IMediator mediator,
+        AdminEventBroadcaster eventBroadcaster,
+        CancellationToken ct)
+    {
+        var result = await mediator.SendAsync(new ToggleUpstreamCommand(slug, body.Enabled), ct).ConfigureAwait(false);
+        if (result.IsFailure)
+        {
+            return MapError(result.Error!);
+        }
+
+        eventBroadcaster.Publish("upstream_health", new { slug = result.Value!.Slug, healthState = result.Value.HealthState });
+        return Results.Ok(result.Value);
+    }
+
+    private static async Task<IResult> HandleRefreshUpstreamAsync(
+        string slug,
+        IToolCatalogAggregator catalogAggregator,
+        IOutputRedactor outputRedactor,
+        AdminEventBroadcaster eventBroadcaster,
+        CancellationToken ct)
+    {
+        var discovery = await catalogAggregator.RefreshUpstreamAsync(slug, ct).ConfigureAwait(false);
+        if (string.Equals(discovery.ErrorCode, MuaraConstants.ErrorCodes.NotFound, StringComparison.Ordinal))
+        {
+            return ErrorResult(StatusCodes.Status404NotFound, MuaraConstants.ErrorCodes.NotFound, $"Upstream '{slug}' was not found.");
+        }
+
+        eventBroadcaster.Publish("upstream_health", new { slug, reachable = discovery.Reachable });
+
+        return Results.Ok(new
+        {
+            slug,
+            reachable = discovery.Reachable,
+            serverName = discovery.ServerName,
+            serverVersion = discovery.ServerVersion,
+            latencyMs = discovery.LatencyMs,
+            discoveredToolCount = discovery.Tools.Count,
+            errorCode = discovery.ErrorCode,
+            message = discovery.Message is null ? null : outputRedactor.Redact(discovery.Message)
+        });
+    }
+
+    private static async Task<IResult> HandleRefreshAllUpstreamsAsync(
+        IToolCatalogAggregator catalogAggregator,
+        AdminEventBroadcaster eventBroadcaster,
+        CancellationToken ct)
+    {
+        await catalogAggregator.RefreshAllAsync(ct).ConfigureAwait(false);
+        eventBroadcaster.Publish("upstream_health", new { checkedUtc = DateTimeOffset.UtcNow });
+        return Results.Ok(new { refreshed = true });
+    }
+
+    private static async Task<IResult> HandleDeleteUpstreamAsync(
+        string slug,
+        IMediator mediator,
+        AdminEventBroadcaster eventBroadcaster,
+        CancellationToken ct)
+    {
+        var result = await mediator.SendAsync(new DeleteUpstreamCommand(slug), ct).ConfigureAwait(false);
+        if (result.IsFailure)
+        {
+            return MapError(result.Error!);
+        }
+
+        eventBroadcaster.Publish("upstream_health", new { slug, deleted = true });
+        return Results.NoContent();
+    }
+
+    private static async Task<IResult> HandleGetProfilesAsync(IMediator mediator, CancellationToken ct)
+    {
+        var result = await mediator.SendAsync(new GetProfilesQuery(), ct).ConfigureAwait(false);
+        return result.IsSuccess ? Results.Ok(result.Value) : MapError(result.Error!);
+    }
+
+    private static Task<IResult> HandleCreateProfileAsync(
+        UpsertProfileCommand body,
+        IMediator mediator,
+        AdminEventBroadcaster eventBroadcaster,
+        McpSessionRegistry sessionRegistry,
+        IHostApplicationLifetime lifetime,
+        ILoggerFactory loggerFactory,
+        CancellationToken ct) =>
+        UpsertProfileCoreAsync(body, mediator, eventBroadcaster, sessionRegistry, lifetime, loggerFactory, ct);
+
+    private static Task<IResult> HandleUpdateProfileAsync(
+        string slug,
+        UpsertProfileCommand body,
+        IMediator mediator,
+        AdminEventBroadcaster eventBroadcaster,
+        McpSessionRegistry sessionRegistry,
+        IHostApplicationLifetime lifetime,
+        ILoggerFactory loggerFactory,
+        CancellationToken ct) =>
+        UpsertProfileCoreAsync(body with { Slug = slug }, mediator, eventBroadcaster, sessionRegistry, lifetime, loggerFactory, ct);
+
+    private static async Task<IResult> UpsertProfileCoreAsync(
+        UpsertProfileCommand command,
+        IMediator mediator,
+        AdminEventBroadcaster eventBroadcaster,
+        McpSessionRegistry sessionRegistry,
+        IHostApplicationLifetime lifetime,
+        ILoggerFactory loggerFactory,
+        CancellationToken ct)
+    {
+        if (ServerConstants.IsReservedProfileSlug(command.Slug))
+        {
+            return ErrorResult(
+                StatusCodes.Status400BadRequest,
+                MuaraConstants.ErrorCodes.ValidationFailed,
+                $"Profile slug '{command.Slug}' is reserved.");
+        }
+
+        var result = await mediator.SendAsync(command, ct).ConfigureAwait(false);
+        if (result.IsFailure)
+        {
+            return MapError(result.Error!);
+        }
+
+        eventBroadcaster.Publish("profile_updated", new { slug = result.Value!.Slug, action = "upsert" });
+        NotifyProfilesChangedSafe(sessionRegistry, result.Value.Slug, lifetime, loggerFactory);
+        return Results.Ok(result.Value);
+    }
+
+    private static async Task<IResult> HandleDeleteProfileAsync(
+        string slug,
+        IDbContextFactory<MuaraDbContext> dbContextFactory,
+        AdminEventBroadcaster eventBroadcaster,
+        McpSessionRegistry sessionRegistry,
+        IHostApplicationLifetime lifetime,
+        ILoggerFactory loggerFactory,
+        CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(slug))
+        {
+            return ErrorResult(
+                StatusCodes.Status400BadRequest,
+                MuaraConstants.ErrorCodes.ValidationFailed,
+                "Profile slug is required.");
+        }
+
+        if (string.Equals(slug, MuaraConstants.DefaultProfileSlug, StringComparison.Ordinal))
+        {
+            return ErrorResult(
+                StatusCodes.Status400BadRequest,
+                MuaraConstants.ErrorCodes.ValidationFailed,
+                "The default profile cannot be deleted.");
+        }
+
+        var nowIso = DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture);
+        await using var db = await dbContextFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
+        await using var tx = await db.Database.BeginTransactionAsync(ct).ConfigureAwait(false);
+
+        var deleted = await db.Profiles
+            .Where(p => p.Slug == slug && !p.IsDefault)
+            .ExecuteDeleteAsync(ct)
+            .ConfigureAwait(false);
+
+        if (deleted == 0)
+        {
+            return ErrorResult(
+                StatusCodes.Status404NotFound,
+                MuaraConstants.ErrorCodes.NotFound,
+                $"Profile '{slug}' was not found or cannot be deleted.");
+        }
+
+        // Revoke active OAuth tokens and unconsumed auth codes bound to the deleted profile in the same transaction.
+        await db.OAuthTokens
+            .Where(t => t.ProfileSlug == slug && t.RevokedUtc == null)
+            .ExecuteUpdateAsync(
+                setters => setters.SetProperty(t => t.RevokedUtc, nowIso),
+                ct)
+            .ConfigureAwait(false);
+
+        await db.OAuthAuthCodes
+            .Where(c => c.ProfileSlug == slug && c.ConsumedUtc == null)
+            .ExecuteUpdateAsync(
+                setters => setters.SetProperty(c => c.ConsumedUtc, nowIso),
+                ct)
+            .ConfigureAwait(false);
+
+        await tx.CommitAsync(ct).ConfigureAwait(false);
+
+        eventBroadcaster.Publish("profile_updated", new { slug, action = "delete" });
+        NotifyProfilesChangedSafe(sessionRegistry, slug, lifetime, loggerFactory);
+        return Results.NoContent();
+    }
+
+    private static void NotifyProfilesChangedSafe(
+        McpSessionRegistry sessionRegistry,
+        string slug,
+        IHostApplicationLifetime lifetime,
+        ILoggerFactory loggerFactory)
+    {
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await sessionRegistry
+                    .NotifyProfilesChangedAsync([slug], lifetime.ApplicationStopping)
+                    .ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (lifetime.ApplicationStopping.IsCancellationRequested)
+            {
+                // Host shutting down.
+            }
+            catch (Exception ex)
+            {
+                loggerFactory
+                    .CreateLogger("Muara.AdminEndpoints")
+                    .LogDebug("Profile change notification skipped ({ExceptionType}).", ex.GetType().Name);
+            }
+        });
+    }
+
+    private static async Task<IResult> HandleListPatsAsync(IMediator mediator, CancellationToken ct)
+    {
+        var result = await mediator.SendAsync(new ListPatsQuery(), ct).ConfigureAwait(false);
+        return result.IsSuccess ? Results.Ok(result.Value) : MapError(result.Error!);
+    }
+
+    private static async Task<IResult> HandleCreatePatAsync(
+        CreatePatCommand body,
+        IMediator mediator,
+        CancellationToken ct)
+    {
+        var result = await mediator.SendAsync(body, ct).ConfigureAwait(false);
+        return result.IsSuccess
+            ? Results.Json(result.Value, statusCode: StatusCodes.Status201Created)
+            : MapError(result.Error!);
+    }
+
+    private static async Task<IResult> HandleRevokePatAsync(
+        string id,
+        IMediator mediator,
+        CancellationToken ct)
+    {
+        var result = await mediator.SendAsync(new RevokePatCommand(id), ct).ConfigureAwait(false);
+        return result.IsSuccess ? Results.NoContent() : MapError(result.Error!);
+    }
+
+    private static async Task<IResult> HandleListOAuthClientsAsync(IMediator mediator, CancellationToken ct)
+    {
+        var result = await mediator.SendAsync(new ListOAuthClientsQuery(), ct).ConfigureAwait(false);
+        return result.IsSuccess ? Results.Ok(result.Value) : MapError(result.Error!);
+    }
+
+    private static async Task<IResult> HandleCreateOAuthClientAsync(
+        CreateOAuthClientCommand body,
+        IMediator mediator,
+        CancellationToken ct)
+    {
+        var result = await mediator.SendAsync(body, ct).ConfigureAwait(false);
+        return result.IsSuccess
+            ? Results.Json(result.Value, statusCode: StatusCodes.Status201Created)
+            : MapError(result.Error!);
+    }
+
+    private static async Task<IResult> HandleRotateOAuthClientSecretAsync(
+        string clientId,
+        IMediator mediator,
+        CancellationToken ct)
+    {
+        var result = await mediator.SendAsync(new RotateOAuthClientSecretCommand(clientId), ct).ConfigureAwait(false);
+        return result.IsSuccess ? Results.Ok(result.Value) : MapError(result.Error!);
+    }
+
+    private static async Task<IResult> HandleRevokeOAuthClientAsync(
+        string clientId,
+        IMediator mediator,
+        CancellationToken ct)
+    {
+        var result = await mediator.SendAsync(new RevokeOAuthClientCommand(clientId), ct).ConfigureAwait(false);
+        return result.IsSuccess ? Results.NoContent() : MapError(result.Error!);
+    }
+
+    private static async Task<IResult> HandleGetAuditLogsAsync(
+        int? limit,
+        DateTimeOffset? beforeUtc,
+        string? upstreamSlug,
+        string? profileSlug,
+        string? decision,
+        IMediator mediator,
+        CancellationToken ct)
+    {
+        var result = await mediator.SendAsync(
+            new GetAuditLogsQuery(
+                Limit: limit ?? 50,
+                BeforeUtc: beforeUtc,
+                UpstreamSlug: upstreamSlug,
+                ProfileSlug: profileSlug,
+                Decision: decision),
+            ct).ConfigureAwait(false);
+
+        return result.IsSuccess ? Results.Ok(result.Value) : MapError(result.Error!);
+    }
+
+    private static IResult HandleSseEvents(
+        HttpContext context,
+        AdminEventBroadcaster eventBroadcaster)
+    {
+        var session = GetAdminSession(context);
+        if (session is null)
+        {
+            return ErrorResult(StatusCodes.Status401Unauthorized, ServerConstants.ErrorCodes.Unauthorized, "Authentication required.");
+        }
+
+        if (!eventBroadcaster.TrySubscribe(session.SessionHash, out var subscription) || subscription is null)
+        {
+            return ErrorResult(
+                StatusCodes.Status429TooManyRequests,
+                ServerConstants.ErrorCodes.RateLimited,
+                "Maximum SSE subscriber limit reached.");
+        }
+
+        // Ensure slot release even if the response ends before the enumerator advances.
+        context.Response.OnCompleted(() => subscription.DisposeAsync().AsTask());
+
+        context.Response.Headers["X-Accel-Buffering"] = "no";
+        context.Response.Headers.CacheControl = "no-cache, no-transform";
+
+        return TypedResults.ServerSentEvents(StreamEventsAsync(subscription, context.RequestAborted));
+    }
+
+    private static async IAsyncEnumerable<SseItem<AdminEventPayload>> StreamEventsAsync(
+        AdminEventSubscription subscription,
+        [EnumeratorCancellation] CancellationToken ct)
+    {
+        await using (subscription.ConfigureAwait(false))
+        {
+            var connected = new AdminEventPayload("connected", DateTimeOffset.UtcNow, new { ok = true });
+            yield return new SseItem<AdminEventPayload>(connected, eventType: connected.EventType);
+
+            var reader = subscription.Reader;
+            Task<bool>? pendingRead = null;
+            while (!ct.IsCancellationRequested)
+            {
+                pendingRead ??= reader.WaitToReadAsync(ct).AsTask();
+                using var delayCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                var delayTask = Task.Delay(SseHeartbeatInterval, delayCts.Token);
+
+                var completed = await Task.WhenAny(pendingRead, delayTask).ConfigureAwait(false);
+                if (completed == delayTask)
+                {
+                    if (ct.IsCancellationRequested)
+                    {
+                        yield break;
+                    }
+
+                    var heartbeat = new AdminEventPayload("heartbeat", DateTimeOffset.UtcNow, null);
+                    yield return new SseItem<AdminEventPayload>(heartbeat, eventType: heartbeat.EventType);
+                    continue;
+                }
+
+                await delayCts.CancelAsync().ConfigureAwait(false);
+
+                bool hasData;
+                try
+                {
+                    hasData = await pendingRead.ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    yield break;
+                }
+
+                pendingRead = null;
+                if (!hasData)
+                {
+                    yield break;
+                }
+
+                while (reader.TryRead(out var payload))
+                {
+                    yield return new SseItem<AdminEventPayload>(payload, eventType: payload.EventType);
+                }
+            }
+        }
+    }
+
+    private static AdminSessionContext? GetAdminSession(HttpContext context) =>
+        context.Items.TryGetValue(ServerConstants.AdminSessionItemKey, out var value)
+            ? value as AdminSessionContext
+            : null;
+
+    private static CookieOptions BuildAdminCookieOptions(HttpContext context, DateTimeOffset? expiresUtc) => new()
+    {
+        HttpOnly = true,
+        SameSite = SameSiteMode.Strict,
+        Path = "/",
+        Secure = context.Request.IsHttps,
+        Expires = expiresUtc,
+        IsEssential = true
+    };
+
+    private static IResult MapError(MuaraError error)
+    {
+        var statusCode = error.ErrorCode switch
+        {
+            MuaraConstants.ErrorCodes.ValidationFailed => StatusCodes.Status400BadRequest,
+            MuaraConstants.ErrorCodes.SsrfBlocked => StatusCodes.Status400BadRequest,
+            MuaraConstants.ErrorCodes.NotFound => StatusCodes.Status404NotFound,
+            MuaraConstants.ErrorCodes.ProfileNotFound => StatusCodes.Status404NotFound,
+            MuaraConstants.ErrorCodes.Conflict => StatusCodes.Status409Conflict,
+            ServerConstants.ErrorCodes.Unauthorized => StatusCodes.Status401Unauthorized,
+            ServerConstants.ErrorCodes.Forbidden => StatusCodes.Status403Forbidden,
+            ServerConstants.ErrorCodes.CsrfInvalid => StatusCodes.Status403Forbidden,
+            MuaraConstants.ErrorCodes.ProfileScopeMismatch => StatusCodes.Status403Forbidden,
+            ServerConstants.ErrorCodes.RateLimited => StatusCodes.Status429TooManyRequests,
+            _ => StatusCodes.Status500InternalServerError
+        };
+
+        var safeMessage = statusCode == StatusCodes.Status500InternalServerError
+            ? "An internal error occurred."
+            : error.Message;
+
+        return Results.Json(
+            new
+            {
+                errorCode = error.ErrorCode,
+                message = safeMessage,
+                validationErrors = error.ValidationErrors
+            },
+            statusCode: statusCode);
+    }
+
+    private static IResult ErrorResult(int statusCode, string errorCode, string message) =>
+        Results.Json(new { errorCode, message }, statusCode: statusCode);
+
+    public sealed record LoginRequest(string? Passphrase);
+    public sealed record ToggleUpstreamRequest(bool Enabled);
+}
