@@ -1,5 +1,5 @@
 # Stage 1: Build embedded Admin UI (glibc avoids @tailwindcss/oxide / Rolldown musl issues)
-FROM node:22-slim AS frontend-build
+FROM node:26-slim AS frontend-build
 WORKDIR /build/frontend
 
 COPY frontend/package*.json ./
