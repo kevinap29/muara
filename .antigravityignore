@@ -1,0 +1,9 @@
+bin/
+obj/
+node_modules/
+dist/
+build/
+/data/
+.gemini/plans/
+graphify-out/*
+!graphify-out/GRAPH_REPORT.md

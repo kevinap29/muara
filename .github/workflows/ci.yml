@@ -1,0 +1,62 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: global.json
+
+      - name: Restore dependencies
+        run: dotnet restore Muara.slnx
+
+      - name: Build
+        run: dotnet build Muara.slnx -c Release --no-restore
+
+      - name: Test
+        run: dotnet test Muara.slnx -c Release --no-build --verbosity normal
+
+  secret-scan:
+    runs-on: ubuntu-latest
+    env:
+      GITLEAKS_VERSION: "8.30.1"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # Use pinned official gitleaks CLI binary to avoid GITLEAKS_LICENSE requirements on org repos
+      - name: Install gitleaks
+        run: |
+          tarball="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          checksums="gitleaks_${GITLEAKS_VERSION}_checksums.txt"
+          base_url="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}"
+          curl -sSfL "${base_url}/${tarball}" -o "/tmp/${tarball}"
+          curl -sSfL "${base_url}/${checksums}" -o "/tmp/${checksums}"
+          line=$(awk -v f="${tarball}" '$2 == f && $1 ~ /^[0-9a-f]{64}$/' "/tmp/${checksums}")
+          test -n "${line}"
+          (cd /tmp && printf '%s\n' "${line}" | sha256sum -c -)
+          tar -xzf "/tmp/${tarball}" -C /usr/local/bin gitleaks
+          rm -f "/tmp/${tarball}" "/tmp/${checksums}"
+
+      - name: Run gitleaks
+        run: gitleaks detect --source . --config .gitleaks.toml --redact --verbose

@@ -1,0 +1,9 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Muara.Core/Muara.Core.csproj" />
+    <Project Path="src/Muara.Proxy/Muara.Proxy.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Muara.Tests/Muara.Tests.csproj" />
+  </Folder>
+</Solution>
