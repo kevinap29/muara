@@ -1,0 +1,127 @@
+# Muara
+
+**Where all your MCP servers meet. One OAuth 2.1 door, zero IdP.**
+
+Muara is a self-hosted, single-binary, zero-IdP MCP gateway built on **.NET 10**, **DB-first SQLite WAL**, and an **embedded Svelte 5 Operator Dashboard**. It unifies 24/7 VPS upstreams and intermittent local upstreams behind dual-port isolation, built-in OAuth 2.1 (`PKCE S256`), flexible or pinned PATs, and Virtual Profiles (`/mcp`, `/mcp/{profile}`).
+
+---
+
+## Features (`v0.1.0`)
+
+- **Dual-Port Isolation**
+  - Public `:8200`: explicit default-deny allowlist serving `/mcp`, single-segment `/mcp/{profile}`, `/.well-known/*`, `/oauth/*`, and `/healthz` only (hard `404` on `/`, `/assets/*`, `/dashboard`, `/admin/*`, encoded separators, and unknown paths).
+  - Admin `127.0.0.1:8201`: localhost-only Operator Dashboard, `/admin/api/*`, and SSE `/admin/api/events` protected by PBKDF2-HMAC-SHA256 passphrase auth (`310_000` iterations), `HttpOnly; SameSite=Strict` cookies, `X-Muara-CSRF`, `Host` allowlist, `Sec-Fetch-Site`, and fail-closed `Origin` checks.
+- **Zero-IdP OAuth 2.1 & PATs**
+  - Built-in RFC 9728 (per-profile Protected Resource Metadata), RFC 8414 (Authorization Server Metadata), PKCE `S256`, atomic single-use auth codes, refresh-token family rotation with reuse revocation, and RFC 7009 `/oauth/revoke`.
+  - Flexible master PATs (`profile_slug = NULL`) or pinned per-profile PATs (`403 PROFILE_SCOPE_MISMATCH` on other profiles).
+- **Virtual Profiles & Lossless Streamable HTTP Proxy**
+  - Serve merged catalogs at `/mcp` (`default`) and custom subsets at `/mcp/{profile}` with collision-safe auto-prefixing (`{slug}__{tool}`), full JSON Schema 2020-12 / `outputSchema` / `StructuredContent` pass-through, bounded cursor pagination, per-upstream timeouts, circuit breaking, HTTP 404 session recovery, and graceful partial availability.
+- **Encrypted Secret Vault & SSRF Defense**
+  - Upstream secrets encrypted at rest with `AES-256-GCM` (env override or auto-generated `/data/master.key` `0600`), DNS-rebinding `ConnectCallback` validation, `AllowAutoRedirect = false`, `UseProxy = false`, and permanent blocks on cloud metadata/link-local ranges (`169.254.0.0/16`, `fe80::/10`).
+- **Embedded Operator Dashboard**
+  - Svelte 5 Runes + Tailwind CSS v4 + Vite 8 Rolldown SPA compiled into 3 embedded assets (`index.html`, `css/app.css`, `js/app.js`) with per-request CSPRNG CSP nonces, zero external CDNs, and 5 tabs: **Overview**, **Upstreams**, **Profiles**, **Auth & Connectors**, and **Live Audit**.
+- **Hardened VPS Container**
+  - Non-root `10001:10001` multi-stage Docker image (`node:22-slim` -> `dotnet/sdk:10.0` -> `dotnet/aspnet:10.0`), `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges:true`, `DOTNET_EnableDiagnostics=0`, and `256 MB` RAM limit.
+
+---
+
+## Quick Start
+
+### Option 1: Docker Compose (Recommended for VPS)
+
+```bash
+cp deploy/.env.example deploy/.env
+chmod 600 deploy/.env
+
+docker compose -f deploy/docker-compose.yml build
+docker compose -f deploy/docker-compose.yml run --rm --no-deps -T muara hash-passphrase
+# Paste the output into deploy/.env as Muara__Security__OwnerPassphraseHash=...
+
+docker compose -f deploy/docker-compose.yml up -d
+```
+
+Verify health and dual-port isolation:
+
+```bash
+curl -fsS http://127.0.0.1:8200/healthz
+curl -s -o /dev/null -w "%{http_code}\n" http://127.0.0.1:8200/   # Expect 404
+curl -s -o /dev/null -w "%{http_code}\n" http://127.0.0.1:8201/   # Expect 200
+```
+
+Access the Operator Dashboard over SSH tunnel:
+
+```bash
+ssh -N -L 8201:127.0.0.1:8201 user@your-vps
+# Open http://127.0.0.1:8201/
+```
+
+See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for Cloudflare Tunnel, `network_mode: host` pairing with co-located upstreams, and `/data` backup instructions.
+
+### Option 2: Build & Run from Source (`.NET 10` + Node 22)
+
+```powershell
+npm --prefix frontend ci
+npm --prefix frontend run check
+npm --prefix frontend run build
+
+dotnet build Muara.slnx -c Release
+dotnet test Muara.slnx -c Release --no-build
+
+# Generate OwnerPassphraseHash and start gateway
+dotnet run --project src/Muara.Server -c Release --no-build -- hash-passphrase
+dotnet run --project src/Muara.Server -c Release --no-build -- serve
+```
+
+> Note: Building `Muara.Server` fails fast with error `MUARA001` if `frontend` has not been built into `src/Muara.Server/wwwroot/`.
+
+---
+
+## Architecture & CLI
+
+```text
+src/Muara.Core      Leaf domain, CQRS/VSA, DB-first SQLite WAL, AES-256-GCM vault, SSRF policy
+  ^
+src/Muara.Proxy     Streamable HTTP proxy, session pool, circuit breaker, lossless catalog merger
+  ^
+src/Muara.Server    Dual-port Kestrel (:8200 / 127.0.0.1:8201), OAuth 2.1, Admin API, SSE, embedded UI
+```
+
+CLI commands:
+- `muara serve` (default) — start dual-port gateway (requires `Muara__Security__OwnerPassphraseHash`).
+- `muara hash-passphrase` — generate PBKDF2-HMAC-SHA256 hash (`>= 12` chars; exits before touching `/data`).
+- `muara --version` — print version (`0.1.0`).
+
+### Connecting an MCP Client
+
+```json
+{
+  "mcpServers": {
+    "muara": {
+      "serverUrl": "https://mcp.example.com/mcp",
+      "headers": {
+        "Authorization": "Bearer <YOUR_PAT>"
+      }
+    }
+  }
+}
+```
+
+Use `/mcp/{profile}` (for example `/mcp/ide`) to expose a scoped Virtual Profile.
+
+---
+
+## Roadmap
+
+- **`v0.1.0` (Released):** Core & proxy, DB-first SQLite WAL, AES-256-GCM vault, dual-port isolation, static OAuth 2.1 + PKCE `S256`, flexible/pinned PATs, embedded Svelte 5 Operator Dashboard, non-root Docker/Compose, and 75 passing xUnit tests.
+- **`v0.2.0` (Planned):** RFC 7591 Dynamic Client Registration (`POST /oauth/register`, fail-closed opt-in), `muara --stdio` local gateway mode, isolated `stdio` upstreams (`InheritEnvironmentVariables = false`, executable allowlist, redacted stderr ring buffer), and corresponding Dashboard UI controls.
+
+## Documentation
+
+- Architecture overview: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+- Security controls & invariants: [docs/SECURITY.md](docs/SECURITY.md)
+- VPS Docker & Tunnel deployment: [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)
+- Contributor & agent rules: [AGENTS.md](AGENTS.md)
+
+## License
+
+Licensed under the [Apache License 2.0](LICENSE). Copyright (c) 2026 Muara Project.

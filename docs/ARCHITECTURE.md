@@ -13,15 +13,15 @@ src/Muara.Core      (LEAF — zero references to Proxy or Server)
   ^
 src/Muara.Proxy     (references Muara.Core only)
   ^
-src/Muara.Server    (Implemented — PR 2: dual-port Kestrel, OAuth 2.1, PATs, Admin API, SSE, CLI)
+src/Muara.Server    (Dual-port Kestrel, OAuth 2.1, PATs, Admin API, SSE, CLI, embedded UI)
 
-tests/Muara.Tests   (xUnit unit & in-memory Kestrel Streamable HTTP integration tests)
-frontend/           (Implemented — PR 3: Svelte 5 Runes + Tailwind v4 + Vite 8 Rolldown -> embedded src/Muara.Server/wwwroot/)
-deploy/             (Implemented — PR 3: 3-stage non-root Dockerfile 10001:10001 + docker-compose.yml + .env.example)
+tests/Muara.Tests   (xUnit unit & Kestrel Streamable HTTP / embedded UI integration tests — 75 tests)
+frontend/           (Svelte 5 Runes + Tailwind v4 + Vite 8 Rolldown -> embedded src/Muara.Server/wwwroot/)
+deploy/             (3-stage non-root Dockerfile 10001:10001 + docker-compose.yml + .env.example)
 db/migrations/      (DB-first idempotent SQLite schema: 001_init.sql)
 ```
 
-### `src/Muara.Core` (Implemented — PR 1)
+### `src/Muara.Core`
 - **Primitives & Config:** `MuaraVersion`, `MuaraConstants`, `MuaraError`, `Result` / `Result<T>`, `MuaraOptions`, `MuaraOptionsBinder` (replace semantics + fail-closed `[]` arrays).
 - **Security & Redaction:** `OutputRedactor` (`Bearer`, `mur_*`, `haspra_*`, `vlt_*`, `PRIVATE KEY`), `UpstreamUrlValidator` (SSRF policy), `AesGcmSecretVault` (`AES-256-GCM`, env master key or `/data/master.key` `0600`).
 - **CQRS / VSA:** Custom `IMediator` (registered `Scoped`) + `ValidationBehavior` (`FluentValidation`), vertical slices under `Features/Upstreams/` and `Features/Profiles/` (diff-based profile upstream reconciliation).
@@ -30,7 +30,7 @@ db/migrations/      (DB-first idempotent SQLite schema: 001_init.sql)
   - Seed: `prof_default` (`slug = 'default'`, mapped to `/mcp`).
   - Pragmas via `SqlitePragmaConnectionInterceptor`: `busy_timeout = 5000`, `synchronous = NORMAL`, `foreign_keys = ON` (`journal_mode = WAL` set during initialization).
 
-### `src/Muara.Proxy` (Implemented — PR 1)
+### `src/Muara.Proxy`
 - `UpstreamSessionPool`: Reusable Streamable HTTP `McpClient` sessions with `SocketsHttpHandler` (`AllowAutoRedirect = false`, `UseProxy = false`, DNS-rebinding `ConnectCallback` IP validation, disposal guard).
 - `StreamableHttpUpstreamClient`: Bounded cursor pagination (`MaxDiscoveryPages = 50`, duplicate-cursor guard), separate discovery vs call timeout `CancellationTokenSource`s, lossless `CallToolResult` pass-through, and strict HTTP 404 session-reset retry (`ClientTransportClosedException` / `HttpRequestException`).
 - `ToolCatalogMerger`: Lossless cloning of tool definitions (including `Execution` and `Icons`) + `none` / `prefix` / `auto` collision-only prefixing (`{slug}__{tool}`).
@@ -38,7 +38,7 @@ db/migrations/      (DB-first idempotent SQLite schema: 001_init.sql)
 - `ToolCatalogAggregator`: Virtual Profile catalog assembly, per-upstream singleflight refresh with monotonic generation guard, full metadata fingerprinting, graceful partial availability, health persistence, and `CatalogChanged` notification hook.
 - `McpErrorResultBuilder`: Structured `CallToolResult { IsError = true }` payload (`errorCode`, `upstream`, `profile`, `message`, `retryable`) with zero raw `ex.Message` and zero-wire-impact `ConditionalWeakTable` tagging (`IsGatewayError`).
 
-### `src/Muara.Server` (Implemented — PR 2)
+### `src/Muara.Server`
 - **CLI & Host (`Program.cs`, `MuaraHostBuilder.cs`, `Cli/`):** `muara --version`, `muara hash-passphrase` (PBKDF2-HMAC-SHA256, `310_000` iterations, masked/stdin, exits **before** DB/`master.key`), and `muara serve` (fail-closed on missing/invalid `OwnerPassphraseHash`, `PublicPort != AdminPort`, `1 MiB` body cap, `AddServerHeader = false`).
 - **Dual-Port Isolation & Middleware Order:** `CaptureDirectPeer` -> conditional `UseForwardedHeaders` (`TrustProxyHeaders == true`, `.NET 10` `KnownIPNetworks`, loopback `KnownProxies`, `ForwardLimit = 2`) -> `DualPortIsolationMiddleware` (public `:8200` explicit default-deny allowlist; admin `127.0.0.1:8201` `Host` allowlist + `Sec-Fetch-Site` + `Origin` + disjoint `404` on `/mcp|/oauth|/.well-known`) -> `AdminSessionAuthMiddleware` -> `UsePublicMcpAuth` -> endpoints.
 - **Public Streamable HTTP & Auth:** Single `app.MapMcp("/mcp/{profile?}")` (`Stateless = false`, `PerSessionExecutionContext = false`, `EnableLegacySse = false`, `IdleTimeout = 30m`, `MaxIdleSessionCount = 200`); `McpSessionRegistry` (cross-profile `Mcp-Session-Id` guard, lazy `McpServer` registration, idle eviction, non-blocking `CatalogChanged` -> `ToolListChangedNotification`); RFC 9728 + RFC 8414 (exact `issuer` + `S256`), `/oauth/authorize` (passphrase consent, `Referrer-Policy: same-origin`, scoped `form-action` CSP, CSRF), `/oauth/token` (PKCE `S256`, atomic auth-code consume, refresh family revocation, dual-auth reject), `/oauth/revoke` (RFC 7009); flexible/pinned `mur_live_*` PATs (`403 PROFILE_SCOPE_MISMATCH`, 60s `last_used_utc` throttle).
@@ -50,7 +50,7 @@ db/migrations/      (DB-first idempotent SQLite schema: 001_init.sql)
 - `PROFILE_NOT_FOUND`, `PROFILE_SCOPE_MISMATCH` (auth layer `403`), `TOOL_NOT_FOUND`
 - `VALIDATION_FAILED`, `CONFLICT`, `NOT_FOUND`, `SSRF_BLOCKED`, `SECRET_VAULT_ERROR`
 
-## 3-PR `v0.1.0` Roadmap
-1. **PR 1 (`feat/v0.1-core-proxy-profiles-and-vault` — MERGED):** Repo scaffold, DB-first SQLite WAL (`001_init.sql`), leaf `Muara.Core`, `AesGcmSecretVault`, `Muara.Proxy`, and xUnit + in-memory Kestrel integration tests.
-2. **PR 2 (`feat/v0.1-dual-port-oauth21-and-admin-api` — MERGED):** `Muara.Server` dual-port Kestrel (`:8200` public MCP/OAuth/healthz vs `127.0.0.1:8201` Admin UI/API/SSE), static OAuth 2.1 clients + PKCE `S256` + refresh family rotation, flexible/pinned PATs, rate limiter/CSP/Origin/XFF guards, CLI (`serve`, `hash-passphrase`, `--version`), and SHA-pinned `ci.yml`.
-3. **PR 3 (`feat/v0.1-operator-dashboard-and-docker-vps` — IMPLEMENTED):** Embedded Svelte 5 + Tailwind v4 + Vite 8 Operator Dashboard (5 tabs: Overview, Upstreams, Profiles, Auth & Connectors, Live Audit), `VerifyEmbeddedAdminUi` (`MUARA001`), non-root `deploy/Dockerfile` (`10001:10001`) + `docker-compose.yml` + `docs/DEPLOYMENT.md`, and 4-job SHA-pinned `ci.yml` (`build-admin-ui`, `build-and-test`, `docker-smoke`, `secret-scan`).
+## 3-PR `v0.1.0` Roadmap (Complete)
+1. **PR 1 (`feat/v0.1-core-proxy-profiles-and-vault` — MERGED `6c5d016`):** Repo scaffold, DB-first SQLite WAL (`001_init.sql`), leaf `Muara.Core`, `AesGcmSecretVault`, `Muara.Proxy`, and xUnit + in-memory Kestrel integration tests (`40` tests).
+2. **PR 2 (`feat/v0.1-dual-port-oauth21-and-admin-api` — MERGED `1e0148d`):** `Muara.Server` dual-port Kestrel (`:8200` public MCP/OAuth/healthz vs `127.0.0.1:8201` Admin UI/API/SSE), static OAuth 2.1 clients + PKCE `S256` + refresh family rotation, flexible/pinned PATs, rate limiter/CSP/Origin/XFF guards, CLI (`serve`, `hash-passphrase`, `--version`), and SHA-pinned `ci.yml` (`60` tests).
+3. **PR 3 (`feat/v0.1-operator-dashboard-and-docker-vps` — MERGED `74c8458`):** Embedded Svelte 5 + Tailwind v4 + Vite 8 Operator Dashboard (5 tabs: Overview, Upstreams, Profiles, Auth & Connectors, Live Audit), `VerifyEmbeddedAdminUi` (`MUARA001`), non-root `deploy/Dockerfile` (`10001:10001`) + `docker-compose.yml` + `docs/DEPLOYMENT.md`, and 4-job SHA-pinned `ci.yml` (`75` tests).
