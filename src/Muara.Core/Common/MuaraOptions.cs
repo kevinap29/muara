@@ -54,7 +54,13 @@ public sealed class AuthOptions
 {
     public List<string> AllowedRedirectUriPatterns { get; set; } =
     [
+        "https://oauth-redirect.googleusercontent.com/r/*",
+        "https://oauth-redirect.googleusercontent.com/a/*",
         "https://*.google.com/*",
+        "https://claude.ai/api/mcp/auth_callback",
+        "https://claude.com/api/mcp/auth_callback",
+        "https://chatgpt.com/connector_platform_oauth_redirect",
+        "https://chatgpt.com/connector/oauth/*",
         "http://127.0.0.1:*/*",
         "http://localhost:*/*",
         "http://[::1]:*/*"

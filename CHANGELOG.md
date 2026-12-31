@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-31
+
+### Fixed
+- **OAuth 2.1 Consent Multi-Hop Redirect in Chromium (`OAuthEndpoints.cs`):**
+  - Replaced `302 Found` in `POST /oauth/authorize` (`approve` and `deny`) with a **`200 OK` zero-JS HTML redirect trampoline** (`<meta http-equiv="Refresh" content="0; URL=..." />` + fallback `<a href="..." rel="noreferrer">Continue</a>`, `HtmlEncoder.Default.Encode` once, `Referrer-Policy: no-referrer`, `Cache-Control: no-store`, `form-action 'none'`), fixing Chromium blocking multi-hop redirects (such as Gemini Web's `oauth-redirect.googleusercontent.com` -> `gemini.google.com`) and preventing CSRF cookie consumption failures on retry.
+  - Tightened `GET /oauth/authorize` CSP from `form-action 'self' <origin>` to strictly **`form-action 'self'`**.
+
+### Changed
+- **Verified AI Web Default Redirect Allowlist (`MuaraOptions.cs`):**
+  - Out-of-the-box `AuthOptions.AllowedRedirectUriPatterns` now includes 10 tight exact/path-scoped presets: Gemini Web (`https://oauth-redirect.googleusercontent.com/r/*`, `/a/*`, `https://*.google.com/*`), Claude Web/Desktop (`https://claude.ai/api/mcp/auth_callback`, `https://claude.com/api/mcp/auth_callback`), ChatGPT/Codex Web (`https://chatgpt.com/connector_platform_oauth_redirect`, `https://chatgpt.com/connector/oauth/*`), and RFC 8252 loopback (`127.0.0.1`, `localhost`, `[::1]`).
+- **Quiet Default EF Core SQL Query Logging (`MuaraHostBuilder.cs`):**
+  - Defaults `Microsoft.EntityFrameworkCore.Database.Command` to `Warning` when unset/whitespace (explicit env/CLI overrides still win), reducing `journald` noise on low-RAM VPS hosts.
+- **Cross-OS Releases & Multi-Arch GHCR (`.github/workflows/release.yml`):**
+  - Expanded binary releases to **`linux-x64`**, **`linux-arm64`**, **`osx-arm64`** (`.tar.gz`), and **`win-x64`** (`.zip` via deterministic Python `zipfile`), repeated `ci.yml`'s 3-file `wwwroot`/`0 crossorigin` check, and generated unified `SHA256SUMS.txt`.
+  - Added independent **`docker-release`** job (`docker/setup-qemu-action` `v4.4.0` -> `setup-buildx-action` `v4.4.1` -> `login-action` `v4.8.0` -> `build-push-action` `v7.4.0`, all 40-char SHA-pinned) pushing `linux/amd64` + `linux/arm64` to `ghcr.io/kevinap29/muara:<version>` (and `:latest` on non-prerelease tags).
+- Bumped SemVer from `0.2.1` to `0.2.2` across code, `frontend/package*.json`, `deploy/`, `bug_report.yml`, and docs (`103/103` passing xUnit tests).
+
 ## [0.2.1] - 2026-12-31
 
 ### Added

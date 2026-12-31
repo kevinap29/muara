@@ -271,11 +271,11 @@ public sealed class ToolInspectorAndSseTests : IAsyncLifetime
             Assert.Equal(SyntheticKeyEnd, props.GetProperty("keyEnd").GetProperty("description").GetString());
         }
 
-        // Verify overview exposes activeSessionsCount >= 0 and version 0.2.1.
+        // Verify overview exposes activeSessionsCount >= 0 and current Muara version.
         var overviewResp = await SendAdminJsonAsync(HttpMethod.Get, "/admin/api/overview");
         Assert.Equal(HttpStatusCode.OK, overviewResp.StatusCode);
         var overview = await overviewResp.Content.ReadFromJsonAsync<JsonElement>();
-        Assert.Equal("0.2.1", overview.GetProperty("version").GetString());
+        Assert.Equal(MuaraVersion.Current, overview.GetProperty("version").GetString());
         Assert.True(overview.GetProperty("activeSessionsCount").GetInt32() >= 0);
 
         // Also initialize a PAT-authenticated MCP session and verify activeSessionsCount increments.

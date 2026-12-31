@@ -3,7 +3,7 @@ services:
     build:
       context: ..
       dockerfile: deploy/Dockerfile
-    image: muara:0.2.1
+    image: muara:0.2.2
     container_name: muara
     restart: unless-stopped
     mem_limit: 256m

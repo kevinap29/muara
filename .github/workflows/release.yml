@@ -48,6 +48,12 @@ jobs:
           npm --prefix frontend run check
           npm --prefix frontend run build
 
+      - name: Verify exact wwwroot output
+        run: |
+          actual=$(cd src/Muara.Server/wwwroot && find . -type f | sed 's|^\./||' | sort | tr '\n' ' ')
+          test "$actual" = "css/app.css index.html js/app.js "
+          ! grep -qi 'crossorigin' src/Muara.Server/wwwroot/index.html
+
       - name: Setup .NET
         uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
@@ -62,12 +68,12 @@ jobs:
       - name: Test
         run: dotnet test Muara.slnx -c Release --no-build
 
-      - name: Publish Linux self-contained tarballs
+      - name: Publish self-contained release archives
         env:
           TAG_NAME: ${{ github.ref_name }}
         run: |
           mkdir -p dist/publish
-          for rid in linux-x64 linux-arm64; do
+          for rid in linux-x64 linux-arm64 osx-arm64 win-x64; do
             out_dir="dist/publish/${rid}"
             dotnet publish src/Muara.Server/Muara.Server.csproj \
               -c Release \
@@ -75,14 +81,28 @@ jobs:
               --self-contained true \
               -p:SkipEmbeddedAdminUiCheck=false \
               -o "${out_dir}"
-            chmod 0755 "${out_dir}/Muara.Server"
-            tar -czf "dist/muara-${TAG_NAME}-${rid}.tar.gz" -C "${out_dir}" .
+            if [ "${rid}" = "win-x64" ]; then
+              python3 - "${out_dir}" "dist/muara-${TAG_NAME}-${rid}.zip" <<'PY'
+          import os, sys, zipfile
+          src_dir, dst_zip = sys.argv[1], sys.argv[2]
+          with zipfile.ZipFile(dst_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+              for root, dirs, files in os.walk(src_dir):
+                  dirs.sort()
+                  for file in sorted(files):
+                      full_path = os.path.join(root, file)
+                      rel_path = os.path.relpath(full_path, src_dir)
+                      zf.write(full_path, rel_path)
+          PY
+            else
+              chmod 0755 "${out_dir}/Muara.Server"
+              tar -czf "dist/muara-${TAG_NAME}-${rid}.tar.gz" -C "${out_dir}" .
+            fi
           done
 
       - name: Generate SHA256SUMS.txt
         run: |
           cd dist
-          sha256sum muara-*.tar.gz > SHA256SUMS.txt
+          sha256sum muara-*.tar.gz muara-*.zip > SHA256SUMS.txt
 
       - name: Upload assets to GitHub Release
         env:
@@ -90,7 +110,75 @@ jobs:
           TAG_NAME: ${{ github.ref_name }}
         run: |
           if gh release view "${TAG_NAME}" >/dev/null 2>&1; then
-            gh release upload "${TAG_NAME}" dist/muara-*.tar.gz dist/SHA256SUMS.txt --clobber
+            gh release upload "${TAG_NAME}" dist/muara-*.tar.gz dist/muara-*.zip dist/SHA256SUMS.txt --clobber
           else
-            gh release create "${TAG_NAME}" dist/muara-*.tar.gz dist/SHA256SUMS.txt --title "Muara ${TAG_NAME}" --generate-notes
+            gh release create "${TAG_NAME}" dist/muara-*.tar.gz dist/muara-*.zip dist/SHA256SUMS.txt --title "Muara ${TAG_NAME}" --generate-notes
           fi
+
+  docker-release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Validate tag matches Directory.Build.props Version
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          props_version=$(python3 -c '
+          import sys, xml.etree.ElementTree as ET
+          root = ET.parse("Directory.Build.props").getroot()
+          el = root.find(".//Version")
+          if el is None or not el.text or not el.text.strip():
+              sys.exit(1)
+          print(el.text.strip())
+          ')
+          expected_tag="v${props_version}"
+          if [ "${TAG_NAME}" != "${expected_tag}" ]; then
+            echo "Tag '${TAG_NAME}' does not match Directory.Build.props <Version> '${expected_tag}'." >&2
+            exit 1
+          fi
+
+      - name: Compute GHCR image metadata
+        id: meta
+        env:
+          REPOSITORY: ${{ github.repository }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          repo_lower=$(printf '%s' "${REPOSITORY}" | tr '[:upper:]' '[:lower:]')
+          image="ghcr.io/${repo_lower}"
+          version="${TAG_NAME#v}"
+          {
+            echo "tags<<EOF"
+            echo "${image}:${version}"
+            case "${TAG_NAME}" in
+              *-*) ;;
+              *) echo "${image}:latest" ;;
+            esac
+            echo "EOF"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push multi-arch Docker image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: deploy/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}

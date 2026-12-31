@@ -1,6 +1,8 @@
 using System.Net;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 using Muara.Core.Common;
 using Muara.Server;
 using Muara.Server.Cli;
@@ -276,6 +278,87 @@ public sealed class ServerSecurityAndAuthTests
         };
         var ttlErrors = MuaraHostBuilder.ValidateStartupOptions(badTtl, enableEphemeralTestPorts: false);
         Assert.Equal(2, ttlErrors.Count);
+    }
+
+    [Fact]
+    public void DefaultAllowedRedirectUriPatterns_AcceptsVerifiedAiWebAndLoopback_AndRejectsSpoofs()
+    {
+        var patterns = new AuthOptions().AllowedRedirectUriPatterns;
+        Assert.Equal(10, patterns.Count);
+
+        string[] allowed =
+        [
+            "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-test",
+            "https://oauth-redirect.googleusercontent.com/a/test",
+            "https://oauth.google.com/cb",
+            "https://claude.ai/api/mcp/auth_callback",
+            "https://claude.com/api/mcp/auth_callback",
+            "https://chatgpt.com/connector_platform_oauth_redirect",
+            "https://chatgpt.com/connector/oauth/abc123",
+            "http://127.0.0.1:43123/callback",
+            "http://localhost:8080/callback",
+            "http://[::1]:4321/cb"
+        ];
+
+        foreach (var uri in allowed)
+        {
+            Assert.True(RedirectUriValidator.TryValidateRedirectUri(uri, patterns, out _, out var err), $"Expected allow for {uri}: {err}");
+        }
+
+        string[] rejected =
+        [
+            "https://evil.googleusercontent.com/r/foo",
+            "https://oauth-redirect.googleusercontent.com/other",
+            "https://claude.ai/evil",
+            "https://claude.ai/api/mcp/auth_callback/extra",
+            "https://claude.com/evil",
+            "https://chatgpt.com/evil",
+            "https://google.com/cb"
+        ];
+
+        foreach (var uri in rejected)
+        {
+            Assert.False(RedirectUriValidator.TryValidateRedirectUri(uri, patterns, out _, out _), $"Expected reject for {uri}");
+        }
+    }
+
+    [Fact]
+    public async Task MuaraHostBuilder_EfCommandLoggingFilter_DefaultsToWarning_AndRespectsExplicitOverride()
+    {
+        const string efCategory = "Microsoft.EntityFrameworkCore.Database.Command";
+        var hash = PassphraseHasher.Hash(TestPassphrase);
+        var tempDir = Path.Combine(Path.GetTempPath(), "muara-log-test-" + Guid.NewGuid().ToString("N")[..8]);
+
+        await using var defaultApp = MuaraHostBuilder.Build(
+            [],
+            opts =>
+            {
+                opts.DataDirectory = tempDir;
+                opts.Host.PublicPort = 0;
+                opts.Host.AdminPort = 0;
+                opts.Security.OwnerPassphraseHash = hash;
+            },
+            enableEphemeralTestPorts: true,
+            suppressDefaultLogging: false);
+
+        var defaultRules = defaultApp.Services.GetRequiredService<IOptions<LoggerFilterOptions>>().Value.Rules;
+        Assert.Contains(defaultRules, r => r.CategoryName == efCategory && r.LogLevel == LogLevel.Warning);
+
+        await using var overrideApp = MuaraHostBuilder.Build(
+            [$"--Logging:LogLevel:{efCategory}=Information"],
+            opts =>
+            {
+                opts.DataDirectory = tempDir;
+                opts.Host.PublicPort = 0;
+                opts.Host.AdminPort = 0;
+                opts.Security.OwnerPassphraseHash = hash;
+            },
+            enableEphemeralTestPorts: true,
+            suppressDefaultLogging: false);
+
+        var overrideRules = overrideApp.Services.GetRequiredService<IOptions<LoggerFilterOptions>>().Value.Rules;
+        Assert.Contains(overrideRules, r => r.CategoryName == efCategory && r.LogLevel == LogLevel.Information);
+        Assert.DoesNotContain(overrideRules, r => r.CategoryName == efCategory && r.LogLevel == LogLevel.Warning);
     }
 
     private sealed class ManualTimeProvider(DateTimeOffset startUtc) : TimeProvider

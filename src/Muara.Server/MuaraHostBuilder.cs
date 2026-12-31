@@ -30,6 +30,10 @@ public static class MuaraHostBuilder
         {
             builder.Logging.ClearProviders();
         }
+        else if (string.IsNullOrWhiteSpace(builder.Configuration["Logging:LogLevel:Microsoft.EntityFrameworkCore.Database.Command"]))
+        {
+            builder.Logging.AddFilter("Microsoft.EntityFrameworkCore.Database.Command", LogLevel.Warning);
+        }
 
         var startupOptions = MuaraOptionsBinder.Bind(builder.Configuration);
         configureOverride?.Invoke(startupOptions);
