@@ -30,6 +30,7 @@ public static partial class ServerConstants
     public const int PatLastUsedThrottleSeconds = 60;
     public const int TokenPrefixLength = 14;
     public const int AuditSummaryMaxLength = 1024;
+    public const int MaxToolSchemaBytes = 16 * 1024;
     public const int MinHealthProbeIntervalSeconds = 5;
 
     public static readonly IReadOnlySet<string> ReservedProfileSlugs = new HashSet<string>(StringComparer.OrdinalIgnoreCase)

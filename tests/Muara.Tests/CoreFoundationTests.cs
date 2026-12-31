@@ -495,6 +495,8 @@ public sealed class CoreFoundationTests : IDisposable
         public int GetDiscoveredToolCount(string upstreamSlug) =>
             toolCounts.TryGetValue(upstreamSlug, out var count) ? count : 0;
 
+        public IReadOnlyList<ModelContextProtocol.Protocol.Tool> GetUpstreamToolsSnapshot(string upstreamSlug) => [];
+
         public void EvictUpstream(string upstreamSlug)
         {
             EvictedSlugs.Add(upstreamSlug);

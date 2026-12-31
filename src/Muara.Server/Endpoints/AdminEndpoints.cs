@@ -2,6 +2,8 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Net.ServerSentEvents;
 using System.Runtime.CompilerServices;
+using System.Text;
+using System.Text.Json;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Routing;
@@ -42,6 +44,7 @@ public static class AdminEndpoints
         api.MapGet("/capabilities", HandleGetCapabilities);
 
         api.MapGet("/upstreams", HandleGetUpstreamsAsync);
+        api.MapGet("/upstreams/{idOrSlug}/tools", HandleGetUpstreamToolsAsync);
         api.MapPost("/upstreams", HandleCreateUpstreamAsync);
         api.MapPut("/upstreams/{slug}", HandleUpdateUpstreamAsync);
         api.MapPatch("/upstreams/{slug}/toggle", HandleToggleUpstreamAsync);
@@ -195,6 +198,7 @@ public static class AdminEndpoints
         IDbContextFactory<MuaraDbContext> dbContextFactory,
         IUpstreamCircuitBreaker circuitBreaker,
         IToolCatalogAggregator catalogAggregator,
+        McpSessionRegistry sessionRegistry,
         IOptions<MuaraOptions> options,
         BoundPortsState boundPorts,
         CancellationToken ct)
@@ -275,6 +279,7 @@ public static class AdminEndpoints
             activePatsCount,
             activeOAuthClientsCount,
             totalTools,
+            activeSessionsCount = sessionRegistry.ActiveSessionCount,
             allowPrivateNetworkUpstreams = opts.Security.AllowPrivateNetworkUpstreams
         });
     }
@@ -304,6 +309,228 @@ public static class AdminEndpoints
     {
         var result = await mediator.SendAsync(new GetUpstreamsQuery(), ct).ConfigureAwait(false);
         return result.IsSuccess ? Results.Ok(result.Value) : MapError(result.Error!);
+    }
+
+    private static async Task<IResult> HandleGetUpstreamToolsAsync(
+        string idOrSlug,
+        IDbContextFactory<MuaraDbContext> dbContextFactory,
+        IUpstreamCircuitBreaker circuitBreaker,
+        IToolCatalogAggregator catalogAggregator,
+        IOutputRedactor outputRedactor,
+        CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(idOrSlug))
+        {
+            return ErrorResult(
+                StatusCodes.Status404NotFound,
+                MuaraConstants.ErrorCodes.NotFound,
+                "Upstream was not found.");
+        }
+
+        await using var db = await dbContextFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
+        var upstream = await db.Upstreams
+            .AsNoTracking()
+            .FirstOrDefaultAsync(u => u.Id == idOrSlug || u.Slug == idOrSlug, ct)
+            .ConfigureAwait(false);
+
+        if (upstream is null)
+        {
+            return ErrorResult(
+                StatusCodes.Status404NotFound,
+                MuaraConstants.ErrorCodes.NotFound,
+                "Upstream was not found.");
+        }
+
+        var snap = circuitBreaker.GetSnapshot(upstream.Slug);
+        var healthState = !upstream.Enabled
+            ? MuaraConstants.HealthStates.Paused
+            : !string.Equals(snap.HealthState, MuaraConstants.HealthStates.Unknown, StringComparison.Ordinal)
+                ? snap.HealthState
+                : upstream.HealthState;
+
+        DateTimeOffset? lastCheckedUtc = snap.LastCheckedUtc;
+        if (lastCheckedUtc is null &&
+            DateTimeOffset.TryParse(upstream.LastCheckedUtc, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var parsedChecked))
+        {
+            lastCheckedUtc = parsedChecked;
+        }
+
+        var snapshotTools = !upstream.Enabled ||
+                            string.Equals(healthState, MuaraConstants.HealthStates.Offline, StringComparison.Ordinal)
+            ? []
+            : catalogAggregator.GetUpstreamToolsSnapshot(upstream.Slug);
+
+        var items = new List<UpstreamToolInspectorItem>(snapshotTools.Count);
+        foreach (var tool in snapshotTools)
+        {
+            var (schemaJson, truncated) = SerializeBoundedInputSchema(
+                tool.InputSchema,
+                ServerConstants.MaxToolSchemaBytes,
+                outputRedactor);
+            items.Add(new UpstreamToolInspectorItem(
+                Name: tool.Name,
+                Description: tool.Description is null ? null : outputRedactor.Redact(tool.Description),
+                InputSchemaJson: schemaJson,
+                InputSchemaTruncated: truncated,
+                ReadOnlyHint: tool.Annotations?.ReadOnlyHint));
+        }
+
+        return Results.Ok(new UpstreamToolInspectorResponse(
+            UpstreamId: upstream.Id,
+            Slug: upstream.Slug,
+            HealthState: healthState,
+            LastCheckedUtc: lastCheckedUtc,
+            Tools: items));
+    }
+
+    private static (string Json, bool Truncated) SerializeBoundedInputSchema(
+        JsonElement schema,
+        int maxBytes,
+        IOutputRedactor redactor)
+    {
+        if (schema.ValueKind is JsonValueKind.Undefined or JsonValueKind.Null)
+        {
+            return ("{}", false);
+        }
+
+        using var buffer = new BoundedUtf8Stream(maxBytes);
+        using (var writer = new Utf8JsonWriter(buffer, new JsonWriterOptions { Indented = false }))
+        {
+            WriteRedactedJsonElement(writer, schema, redactor, buffer);
+            if (!buffer.Exceeded)
+            {
+                writer.Flush();
+            }
+        }
+
+        return buffer.Exceeded
+            ? ("{}", true)
+            : (buffer.GetUtf8String(), false);
+    }
+
+    private static void WriteRedactedJsonElement(
+        Utf8JsonWriter writer,
+        JsonElement element,
+        IOutputRedactor redactor,
+        BoundedUtf8Stream stream)
+    {
+        if (stream.Exceeded || writer.BytesCommitted + writer.BytesPending > stream.MaxBytes)
+        {
+            stream.MarkExceeded();
+            return;
+        }
+
+        switch (element.ValueKind)
+        {
+            case JsonValueKind.Object:
+                writer.WriteStartObject();
+                foreach (var prop in element.EnumerateObject())
+                {
+                    if (stream.Exceeded || writer.BytesCommitted + writer.BytesPending > stream.MaxBytes)
+                    {
+                        stream.MarkExceeded();
+                        return;
+                    }
+
+                    writer.WritePropertyName(redactor.Redact(prop.Name));
+                    WriteRedactedJsonElement(writer, prop.Value, redactor, stream);
+                }
+
+                if (!stream.Exceeded)
+                {
+                    writer.WriteEndObject();
+                }
+                break;
+
+            case JsonValueKind.Array:
+                writer.WriteStartArray();
+                foreach (var item in element.EnumerateArray())
+                {
+                    if (stream.Exceeded || writer.BytesCommitted + writer.BytesPending > stream.MaxBytes)
+                    {
+                        stream.MarkExceeded();
+                        return;
+                    }
+
+                    WriteRedactedJsonElement(writer, item, redactor, stream);
+                }
+
+                if (!stream.Exceeded)
+                {
+                    writer.WriteEndArray();
+                }
+                break;
+
+            case JsonValueKind.String:
+                writer.WriteStringValue(redactor.Redact(element.GetString() ?? string.Empty));
+                break;
+
+            default:
+                element.WriteTo(writer);
+                break;
+        }
+    }
+
+    private sealed class BoundedUtf8Stream(int maxBytes) : Stream
+    {
+        private readonly MemoryStream _buffer = new(Math.Min(maxBytes, 4096));
+
+        public int MaxBytes => maxBytes;
+        public bool Exceeded { get; private set; }
+        public override bool CanRead => false;
+        public override bool CanSeek => false;
+        public override bool CanWrite => true;
+        public override long Length => _buffer.Length;
+        public override long Position
+        {
+            get => _buffer.Position;
+            set => throw new NotSupportedException();
+        }
+
+        public void MarkExceeded()
+        {
+            if (!Exceeded)
+            {
+                Exceeded = true;
+                _buffer.SetLength(0);
+            }
+        }
+
+        public override void Write(byte[] buffer, int offset, int count) =>
+            Write(buffer.AsSpan(offset, count));
+
+        public override void Write(ReadOnlySpan<byte> buffer)
+        {
+            if (Exceeded)
+            {
+                return;
+            }
+
+            if (_buffer.Length + buffer.Length > maxBytes)
+            {
+                MarkExceeded();
+                return;
+            }
+
+            _buffer.Write(buffer);
+        }
+
+        public string GetUtf8String() => Encoding.UTF8.GetString(_buffer.GetBuffer(), 0, (int)_buffer.Length);
+
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                _buffer.Dispose();
+            }
+
+            base.Dispose(disposing);
+        }
     }
 
     private static async Task<IResult> HandleCreateUpstreamAsync(
@@ -798,6 +1025,18 @@ public static class AdminEndpoints
 
     public sealed record LoginRequest(string? Passphrase);
     public sealed record ToggleUpstreamRequest(bool Enabled);
+    public sealed record UpstreamToolInspectorItem(
+        string Name,
+        string? Description,
+        string InputSchemaJson,
+        bool InputSchemaTruncated,
+        bool? ReadOnlyHint);
+    public sealed record UpstreamToolInspectorResponse(
+        string UpstreamId,
+        string Slug,
+        string HealthState,
+        DateTimeOffset? LastCheckedUtc,
+        IReadOnlyList<UpstreamToolInspectorItem> Tools);
 
     public sealed record UpsertUpstreamRequest(
         string? Slug,

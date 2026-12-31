@@ -56,8 +56,8 @@
 </script>
 
 <div class="space-y-4">
-  <div class="rounded-xl border border-line bg-surface p-4">
-    <div class="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+  <div class="rounded-lg border border-line bg-surface p-4">
+    <div class="grid grid-cols-1 gap-3 sm:grid-cols-3">
       <div>
         <label for="audit-decision" class="mb-1.5 block text-xs font-medium text-ink-muted">
           Decision
@@ -103,38 +103,38 @@
           onchange={applyFilters}
         />
       </div>
+    </div>
 
-      <div class="flex items-end gap-2">
+    <div class="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-line pt-2.5 text-xs text-ink-dim">
+      <div class="flex flex-wrap items-center gap-3">
+        <span class="tabular-nums">
+          <strong class="font-mono text-ink-muted">{consoleStore.auditLogs.length}</strong>
+          {consoleStore.auditLogs.length === 1 ? 'entry' : 'entries'} shown
+        </span>
         {#if hasActiveFilter}
           <button
             type="button"
             onclick={clearFilters}
-            class="inline-flex flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-line bg-canvas px-3 py-2 text-xs font-medium text-ink-muted hover:text-ink"
+            class="inline-flex cursor-pointer items-center gap-1 text-xs font-medium text-ink-muted hover:text-ink"
           >
-            <RotateCcw class="h-3.5 w-3.5" />
-            Reset
+            <RotateCcw class="h-3 w-3" />
+            Reset filters
           </button>
         {/if}
+      </div>
+      <div class="flex items-center gap-2 font-mono text-[11px]">
+        <span>SSE: {consoleStore.sseStatus}</span>
         <button
           type="button"
           disabled={consoleStore.loadingAudit}
           onclick={() => consoleStore.loadAudit(true)}
-          class="inline-flex flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-line bg-canvas px-3 py-2 text-xs font-medium text-ink hover:border-accent/50 hover:text-accent-bright disabled:opacity-50"
+          aria-label="Reload audit entries"
+          title="Reload audit entries"
+          class="cursor-pointer rounded border border-line bg-canvas p-1 text-ink-muted transition-colors hover:border-accent/50 hover:text-accent-bright disabled:opacity-50"
         >
-          <RefreshCw class={['h-3.5 w-3.5', consoleStore.loadingAudit && 'animate-spin']} />
-          Refresh
+          <RefreshCw class={['h-3 w-3', consoleStore.loadingAudit && 'animate-spin']} />
         </button>
       </div>
-    </div>
-
-    <div class="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-line pt-3 text-xs text-ink-dim">
-      <span>
-        Showing <strong class="font-mono text-ink-muted tabular-nums">{consoleStore.auditLogs.length}</strong>
-        entries (live stream buffer capped at {MAX_AUDIT_ITEMS}, deduplicated by ID).
-      </span>
-      <span class="font-mono">
-        SSE: {consoleStore.sseStatus}
-      </span>
     </div>
   </div>
 
@@ -157,7 +157,7 @@
     {:else}
       <div class="muara-scroll overflow-x-auto">
         <table class="w-full min-w-[920px] border-collapse text-left text-xs">
-          <thead class="border-b border-line bg-canvas/60 uppercase tracking-wider text-ink-dim">
+          <thead class="border-b border-line bg-canvas/60 text-xs font-medium text-ink-dim">
             <tr>
               <th class="px-4 py-3">Time</th>
               <th class="px-4 py-3">Decision</th>
@@ -223,13 +223,11 @@
       </div>
 
       <div class="flex items-center justify-between gap-3 border-t border-line px-5 py-3.5 text-xs">
-        <span class="text-ink-dim">
+        <span class="text-ink-dim tabular-nums">
           {#if atCap}
-            Maximum live buffer ({MAX_AUDIT_ITEMS}) reached. Narrow filters to inspect older rows.
-          {:else if consoleStore.auditHasMore}
-            More historical entries available.
+            {consoleStore.auditLogs.length} entries · buffer cap ({MAX_AUDIT_ITEMS}) reached; narrow filters for older rows
           {:else}
-            End of loaded audit window.
+            {consoleStore.auditLogs.length} {consoleStore.auditLogs.length === 1 ? 'entry' : 'entries'} · buffered in memory (cap {MAX_AUDIT_ITEMS})
           {/if}
         </span>
 

@@ -42,6 +42,9 @@ public sealed class ToolCatalogAggregator(
     public int GetDiscoveredToolCount(string upstreamSlug) =>
         _discoveredTools.TryGetValue(upstreamSlug, out var tools) ? tools.Count : 0;
 
+    public IReadOnlyList<Tool> GetUpstreamToolsSnapshot(string upstreamSlug) =>
+        _discoveredTools.TryGetValue(upstreamSlug, out var tools) ? tools : [];
+
     public void EvictUpstream(string upstreamSlug)
     {
         if (EvictUpstreamCore(upstreamSlug))
@@ -367,7 +370,10 @@ public sealed class ToolCatalogAggregator(
                 if (discovery.Reachable)
                 {
                     circuitBreaker.RecordSuccess(entity.Slug);
-                    _discoveredTools[entity.Slug] = discovery.Tools;
+                    IReadOnlyList<Tool> immutableSnapshot = discovery.Tools.Count == 0
+                        ? []
+                        : Array.AsReadOnly(discovery.Tools.ToArray());
+                    _discoveredTools[entity.Slug] = immutableSnapshot;
 
                     var newFp = ComputeToolsFingerprint(discovery.Tools);
                     var previousFp = _toolFingerprints.TryGetValue(entity.Slug, out var oldFp) ? oldFp : null;

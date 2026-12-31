@@ -35,6 +35,7 @@ export interface OverviewDto {
   activeOAuthClientsCount: number;
   totalTools: number;
   allowPrivateNetworkUpstreams: boolean;
+  activeSessionsCount?: number;
 }
 
 export interface CapabilitiesDto {
@@ -92,6 +93,22 @@ export interface UpsertUpstreamRequest {
   discoveryTimeoutSec: number;
   callTimeoutSec: number;
   attachToDefaultProfileOnCreate: boolean;
+}
+
+export interface UpstreamToolDto {
+  name: string;
+  description: string | null;
+  inputSchemaJson: string | null;
+  inputSchemaTruncated: boolean;
+  readOnlyHint: boolean | null;
+}
+
+export interface UpstreamToolsResponseDto {
+  upstreamId: string;
+  slug: string;
+  healthState: HealthState;
+  lastCheckedUtc: string | null;
+  tools: UpstreamToolDto[];
 }
 
 export interface UpstreamRefreshResult {

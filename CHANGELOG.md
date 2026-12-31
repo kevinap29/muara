@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-31
+
+### Added
+- **Tool Inspector & Live DCR Refresh:**
+  - `GET /admin/api/upstreams/{idOrSlug}/tools` (admin-only `:8201`, `404` generic on miss) serving immutable `Array.AsReadOnly` cached tool snapshots via `IToolCatalogAggregator.GetUpstreamToolsSnapshot`, recursive `WriteRedactedJsonElement` (redacts leaf strings & property names pre-escaping so Base64 `+` and split PEM blocks stay valid JSON), and early-stop `16 KB` `BoundedUtf8Stream` truncation.
+  - Read-only **Tool Inspector** `<dialog {@attach}>` opened by clicking the `TOOLS` count in `UpstreamsTab` (copyable name, `read-only` hint, collapsible formatted `inputSchema`, clean truncation banner without `<pre>{}</pre>`).
+  - `OverviewDto.activeSessionsCount` sourced from `McpSessionRegistry.ActiveSessionCount`.
+  - Zero-payload `oauth_clients_changed` SSE event fired immediately after DB commit on `POST /oauth/register` (`201 Created`) triggering a debounced (`500ms`) silent refresh of `OAuth Clients` in `AuthConnectorsTab`.
+- **Automated Release Workflow & Native VPS Guide:**
+  - `.github/workflows/release.yml` (SHA-pinned `checkout`/`setup-node`/`setup-dotnet`, `push: tags: ["v*"]`, tag-vs-`Directory.Build.props` guard, self-contained `linux-x64` & `linux-arm64` tarballs + `SHA256SUMS.txt` uploaded via built-in `gh` CLI).
+  - Added Section 7 to `docs/DEPLOYMENT.md`: native Linux VPS (2 GB RAM, no Docker) hardened `systemd` unit (`DOTNET_gcServer=0`, `MemoryHigh=192M`, `MemoryMax=256M`) + `cloudflared` `:8200`-only ingress.
+  - `100/100` passing Release xUnit tests.
+
+### Changed
+- **Operator-Grade UI Polish (`frontend/`):**
+  - `OverviewTab`: consolidated 4 KPI cards + redundant health breakdown + 4 duplicate shortcut buttons into 1 horizontal status strip (`Tools`, `Upstreams`, `Profiles`, `Credentials`, `Sessions`) plus Runtime (`Private-net`/`DCR`/`stdio` flags) & Recent Activity (UTC hover tooltip).
+  - `AppShell`: active sidebar nav uses neutral fill + `2px` left Electric Sky bar instead of 4-sided outline ring.
+  - `ProfilesTab`: displays & copies full endpoint URL (`{publicBaseUrl}/mcp` / `/mcp/{slug}`) via `buildEndpointUrl`.
+  - `AuthConnectorsTab`: de-pilled `OAuth Clients` rows (`1` status dot + inline mono metadata) with subtle DCR strip divider.
+  - `LiveAuditTab`: removed duplicate labeled `Refresh` button, added icon-only reload + `Reset filters`, replaced footer copy with buffer cap readout.
+  - Removed excessive `UPPERCASE tracking-wider` micro-labels across all dashboard tabs.
+- Bumped SemVer from `0.2.0` to `0.2.1` across code, `frontend/package*.json`, `deploy/`, `bug_report.yml`, and docs (`DcrAndCapabilitiesTests` now asserts against `MuaraVersion.Current`).
+
 ## [0.2.0] - 2026-12-31
 
 ### Added

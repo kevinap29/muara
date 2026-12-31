@@ -1,4 +1,4 @@
-# Muara — Architecture Overview (`v0.2.0` — Complete)
+# Muara — Architecture Overview (`v0.2.1` — Complete)
 
 **Muara** is a self-hosted, single-binary, zero-IdP MCP gateway built on `.NET 10` (`net10.0`) and DB-first SQLite WAL. It unifies 24/7 VPS upstreams and intermittent local upstreams behind one OAuth 2.1 entry point and Virtual Profiles (`/mcp`, `/mcp/{profile}`).
 
@@ -15,7 +15,7 @@ src/Muara.Proxy     (references Muara.Core only)
   ^
 src/Muara.Server    (Dual-port Kestrel, OAuth 2.1, PATs, Admin API, SSE, CLI, embedded UI)
 
-tests/Muara.Tests   (xUnit unit & Kestrel Streamable HTTP / stdio / DCR / UI tests — 96 tests)
+tests/Muara.Tests   (xUnit unit & Kestrel Streamable HTTP / stdio / DCR / Tool Inspector / UI tests — 100 tests)
 tests/Muara.Tests.FakeStdioServer (zero-NuGet net10.0 fake JSON-RPC subprocess for stdio tests)
 frontend/           (Svelte 5 Runes + Tailwind v4 + Vite 8 Rolldown -> embedded src/Muara.Server/wwwroot/)
 deploy/             (3-stage non-root Dockerfile 10001:10001 + docker-compose.yml + .env.example)
@@ -58,4 +58,5 @@ db/migrations/      (DB-first sequential SQLite schema: 001_init.sql -> 002_v020
 2. **PR 2 (`feat/v0.1-dual-port-oauth21-and-admin-api` — MERGED `1e0148d`):** `Muara.Server` dual-port Kestrel (`:8200` public MCP/OAuth/healthz vs `127.0.0.1:8201` Admin UI/API/SSE), static OAuth 2.1 clients + PKCE `S256` + refresh family rotation, flexible/pinned PATs, rate limiter/CSP/Origin/XFF guards, CLI (`serve`, `hash-passphrase`, `--version`), and SHA-pinned `ci.yml` (`60` tests).
 3. **PR 3 (`feat/v0.1-operator-dashboard-and-docker-vps` — MERGED `74c8458`):** Embedded Svelte 5 + Tailwind v4 + Vite 8 Operator Dashboard (5 tabs), `VerifyEmbeddedAdminUi` (`MUARA001`), non-root `deploy/Dockerfile` (`10001:10001`) + `docker-compose.yml` + `docs/DEPLOYMENT.md`, and 4-job SHA-pinned `ci.yml` (`75` tests).
 4. **PR 4 (`feat/v0.2-db-migration-and-stdio-transport` — MERGED `606a15d`):** `002_v020_dcr_and_stdio.sql` (`PRAGMA user_version = 2`), sequential `DbFirstSchemaInitializer`, `StdioUpstreamPolicy`, `StdioUpstreamClient`, `CompositeUpstreamProxyClient`, `StdioGatewayHost` (`muara --stdio [--profile <slug>]`), and `FakeStdioServer` (`90` tests).
-5. **PR 5 (`feat/v0.2-rfc7591-dcr-and-dashboard-ui`):** Opt-in RFC 7591 `POST /oauth/register` DCR + dedicated `DcrRateLimiter` + atomic `BEGIN IMMEDIATE` quota + strict `ExpiresUtc` enforcement across OAuth & `/mcp`, `GET /admin/api/capabilities`, `AuditLogDto.TransportType`, Dashboard UI updates, SemVer bump `0.2.0` (`96` tests).
+5. **PR 5 (`feat/v0.2-rfc7591-dcr-and-dashboard-ui` — MERGED `0a9d746`):** Opt-in RFC 7591 `POST /oauth/register` DCR + dedicated `DcrRateLimiter` + atomic `BEGIN IMMEDIATE` quota + strict `ExpiresUtc` enforcement across OAuth & `/mcp`, `GET /admin/api/capabilities`, `AuditLogDto.TransportType`, Dashboard UI updates, SemVer bump `0.2.0` (`96` tests).
+6. **`v0.2.1` (`feat/v0.2.1-tool-inspector-and-ui-polish`):** Read-only Tool Inspector (`GET /admin/api/upstreams/{idOrSlug}/tools` + redacted `16 KB` bounded JSON serializer + dialog), `OverviewDto.activeSessionsCount`, `oauth_clients_changed` SSE live sync, `ProfilesTab` full URLs, UI de-slop, `.github/workflows/release.yml` (`linux-x64`/`linux-arm64` + `SHA256SUMS.txt`), and native `systemd` VPS guide (`100` tests).

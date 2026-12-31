@@ -4,6 +4,7 @@ import {
   MAX_AUDIT_ITEMS,
   SSE_BACKOFF_MS,
   SSE_ENDPOINT,
+  SSE_OAUTH_CLIENTS_REFRESH_DEBOUNCE_MS,
   SSE_REFRESH_DEBOUNCE_MS
 } from '../constants';
 import { extractErrorMessage } from '../helpers/format';
@@ -66,6 +67,7 @@ export class ConsoleStore {
   private sseReconnectTimer: number | null = null;
   private upstreamRefreshTimer: number | null = null;
   private profileRefreshTimer: number | null = null;
+  private oauthClientsRefreshTimer: number | null = null;
   private loginRetryTimer: number | null = null;
   private toastSeq = 0;
   private toastTimers = new Map<number, number>();
@@ -487,6 +489,10 @@ export class ConsoleStore {
       this.scheduleProfileRefresh();
     });
 
+    es.addEventListener('oauth_clients_changed', () => {
+      this.scheduleOAuthClientsRefresh();
+    });
+
     es.addEventListener('audit_entry', (event: Event) => {
       if (this.eventSource !== es) return;
       try {
@@ -550,6 +556,19 @@ export class ConsoleStore {
     }, SSE_REFRESH_DEBOUNCE_MS);
   }
 
+  private scheduleOAuthClientsRefresh(): void {
+    if (this.oauthClientsRefreshTimer !== null) {
+      window.clearTimeout(this.oauthClientsRefreshTimer);
+    }
+    this.oauthClientsRefreshTimer = window.setTimeout(() => {
+      this.oauthClientsRefreshTimer = null;
+      if (this.disposed || this.authState !== 'authenticated') return;
+      void this.refreshOAuthClients().catch(() => {
+        // Ignore background SSE refresh failure; explicit actions report errors.
+      });
+    }, SSE_OAUTH_CLIENTS_REFRESH_DEBOUNCE_MS);
+  }
+
   private clearRefreshTimers(): void {
     if (this.upstreamRefreshTimer !== null) {
       window.clearTimeout(this.upstreamRefreshTimer);
@@ -558,6 +577,10 @@ export class ConsoleStore {
     if (this.profileRefreshTimer !== null) {
       window.clearTimeout(this.profileRefreshTimer);
       this.profileRefreshTimer = null;
+    }
+    if (this.oauthClientsRefreshTimer !== null) {
+      window.clearTimeout(this.oauthClientsRefreshTimer);
+      this.oauthClientsRefreshTimer = null;
     }
   }
 
