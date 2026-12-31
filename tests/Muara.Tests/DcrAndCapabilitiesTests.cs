@@ -806,8 +806,9 @@ public sealed class DcrAndCapabilitiesTests
             postReq.Headers.Add("Cookie", csrfCookiePair);
 
             var postResp = await PublicClient.SendAsync(postReq);
-            Assert.Equal(HttpStatusCode.Found, postResp.StatusCode);
-            var query = QueryHelpers.ParseQuery(postResp.Headers.Location!.Query);
+            var location = await ServerDualPortIntegrationTests.ParseRedirectTrampolineAsync(postResp);
+            var query = QueryHelpers.ParseQuery(location.Query);
+            Assert.Equal("dcr-state", query["state"].ToString());
             return query["code"].ToString();
         }
 

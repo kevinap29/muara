@@ -2,14 +2,20 @@
 
 This guide covers deploying **Muara** with Docker Compose on an Ubuntu Linux VPS using dual-port isolation (`:8200` public MCP/OAuth/healthz, `:8201` localhost-only Admin UI).
 
-## 1. Build Image & Generate Owner Passphrase Hash
+## 1. Build or Pull Image & Generate Owner Passphrase Hash
+
+Pull the prebuilt multi-arch GHCR image (`linux/amd64` + `linux/arm64`), or build from source:
 
 ```bash
+# Option A: Pull prebuilt multi-arch image from GHCR
+# (`deploy/docker-compose.yml` uses local `build:` with `image: muara:0.2.2`, so either run via `docker run` or update `image:` and drop `build:`)
+docker pull ghcr.io/kevinap29/muara:0.2.2
+
 cd /opt/muara
 cp deploy/.env.example deploy/.env
 chmod 600 deploy/.env
 
-# Build the container image (multi-stage, non-root UID 10001)
+# Option B: Build the container image from source (multi-stage, non-root UID 10001)
 docker compose -f deploy/docker-compose.yml build
 
 # Generate PBKDF2-SHA256 OwnerPassphraseHash interactively (or via `run --rm --no-deps -T` when piping stdin)
@@ -89,7 +95,7 @@ For low-memory Ubuntu VPS hosts (e.g., 2 GB RAM without Docker overhead), run th
 Pick `linux-x64` or `linux-arm64`, verify the checksum before extracting, and install into `/opt/muara`:
 
 ```bash
-VERSION="v0.2.1"
+VERSION="v0.2.2"
 ARCH="linux-x64" # or linux-arm64
 BASE_URL="https://github.com/kevinap29/muara/releases/download/${VERSION}"
 
@@ -102,6 +108,11 @@ sudo mkdir -p /opt/muara
 sudo tar -xzf "muara-${VERSION}-${ARCH}.tar.gz" -C /opt/muara
 sudo chmod 0755 /opt/muara/Muara.Server
 ```
+
+> **Desktop Prebuilt Binaries (`win-x64` & `osx-arm64`):** Releases also include `muara-${VERSION}-win-x64.zip` (Windows x64) and `muara-${VERSION}-osx-arm64.tar.gz` (Apple Silicon macOS). Verify against `SHA256SUMS.txt` before extracting; on macOS, clear the quarantine attribute on the unsigned binary before first run:
+> ```bash
+> xattr -d com.apple.quarantine Muara.Server
+> ```
 
 ### 7.2 Dedicated User, State Directory & Environment
 
@@ -137,6 +148,8 @@ sudo chmod 0640 /etc/muara/muara.env
 ```
 
 *(Or `sudo chown muara:muara /etc/muara/muara.env && sudo chmod 0600 /etc/muara/muara.env`.)*
+
+> **Upgrading from `v0.2.1`:** Default `AllowedRedirectUriPatterns` in `v0.2.2` already covers Gemini Web, Claude Web/Desktop, ChatGPT/Codex Web, and loopback, so you can remove manual `AllowedRedirectUriPatterns__*` overrides in `/etc/muara/muara.env`.
 
 ### 7.3 Hardened `systemd` Unit (`/etc/systemd/system/muara.service`)
 

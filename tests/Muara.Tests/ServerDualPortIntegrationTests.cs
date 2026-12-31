@@ -4,6 +4,7 @@ using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Hosting.Server;
@@ -390,18 +391,72 @@ public sealed class ServerDualPortIntegrationTests : IAsyncLifetime
             $"/oauth/authorize?response_type=code&client_id={Uri.EscapeDataString(clientId)}&redirect_uri={Uri.EscapeDataString(RedirectUri)}&code_challenge_method=S256");
         Assert.Equal(HttpStatusCode.BadRequest, noChalResp.StatusCode);
 
-        // TC-12: Verify Referrer-Policy: same-origin, Cache-Control: no-store, scoped CSP form-action, HTML-encoded client_name.
+        // TC-12: Verify Referrer-Policy: same-origin, Cache-Control: no-store, strict CSP form-action 'self', HTML-encoded client_name.
         var okResp = await _publicClient.GetAsync(
             $"/oauth/authorize?response_type=code&client_id={Uri.EscapeDataString(clientId)}&redirect_uri={Uri.EscapeDataString(RedirectUri)}&code_challenge={challenge}&code_challenge_method=S256");
         Assert.Equal(HttpStatusCode.OK, okResp.StatusCode);
         Assert.Equal("same-origin", okResp.Headers.GetValues("Referrer-Policy").First());
         Assert.Contains("no-store", okResp.Headers.CacheControl!.ToString(), StringComparison.Ordinal);
         var csp = okResp.Headers.GetValues("Content-Security-Policy").First();
-        Assert.Contains("form-action 'self' http://127.0.0.1:43123", csp, StringComparison.Ordinal);
+        Assert.Contains("form-action 'self';", csp, StringComparison.Ordinal);
+        Assert.DoesNotContain("http://127.0.0.1:43123", csp, StringComparison.Ordinal);
 
         var html = await okResp.Content.ReadAsStringAsync();
         Assert.DoesNotContain("<script>alert('xss')</script>", html, StringComparison.Ordinal);
         Assert.Contains("&lt;script&gt;", html, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task OAuthAuthorize_DenyAction_ReturnsRedirectTrampolineWithAccessDeniedAndNoDoubleEncoding()
+    {
+        var clientId = await CreateOAuthClientAsync("Deny <Client>", [RedirectUri], allowedProfileSlug: null, confidential: false);
+        var challenge = TokenCrypto.ComputePkceS256Challenge(new string('d', 43));
+        const string state = "deny-state&x=1";
+
+        var getUrl = QueryHelpers.AddQueryString("/oauth/authorize", new Dictionary<string, string?>
+        {
+            ["response_type"] = "code",
+            ["client_id"] = clientId,
+            ["redirect_uri"] = RedirectUri,
+            ["code_challenge"] = challenge,
+            ["code_challenge_method"] = "S256",
+            ["resource"] = $"{_publicBaseUrl}/mcp",
+            ["state"] = state
+        });
+
+        var getResp = await _publicClient.GetAsync(getUrl);
+        Assert.Equal(HttpStatusCode.OK, getResp.StatusCode);
+        var csrfCookiePair = getResp.Headers.GetValues("Set-Cookie").First().Split(';', 2)[0];
+        var csrfValue = csrfCookiePair[(csrfCookiePair.IndexOf('=') + 1)..];
+
+        using var postReq = new HttpRequestMessage(HttpMethod.Post, "/oauth/authorize")
+        {
+            Content = new FormUrlEncodedContent(new Dictionary<string, string>
+            {
+                ["csrf_token"] = csrfValue,
+                ["response_type"] = "code",
+                ["client_id"] = clientId,
+                ["redirect_uri"] = RedirectUri,
+                ["code_challenge"] = challenge,
+                ["code_challenge_method"] = "S256",
+                ["resource"] = $"{_publicBaseUrl}/mcp",
+                ["state"] = state,
+                ["action"] = "deny"
+            })
+        };
+        postReq.Headers.Add("Cookie", csrfCookiePair);
+
+        var postResp = await _publicClient.SendAsync(postReq);
+        var body = await postResp.Content.ReadAsStringAsync();
+        Assert.DoesNotContain("Deny <Client>", body, StringComparison.Ordinal);
+        Assert.Contains("Deny &lt;Client&gt;", body, StringComparison.Ordinal);
+
+        var target = await ParseRedirectTrampolineAsync(postResp);
+        Assert.StartsWith(RedirectUri, target.AbsoluteUri, StringComparison.Ordinal);
+        var query = QueryHelpers.ParseQuery(target.Query);
+        Assert.Equal("access_denied", query["error"].ToString());
+        Assert.Equal(state, query["state"].ToString());
+        Assert.False(query.ContainsKey("code"));
     }
 
     [Fact]
@@ -999,11 +1054,40 @@ public sealed class ServerDualPortIntegrationTests : IAsyncLifetime
         postReq.Headers.Add("Cookie", csrfCookiePair);
 
         var postResp = await _publicClient.SendAsync(postReq);
-        Assert.Equal(HttpStatusCode.Found, postResp.StatusCode);
-        var location = postResp.Headers.Location!;
+        var location = await ParseRedirectTrampolineAsync(postResp);
         var query = QueryHelpers.ParseQuery(location.Query);
         Assert.Equal(state, query["state"].ToString());
         return query["code"].ToString();
+    }
+
+    internal static async Task<Uri> ParseRedirectTrampolineAsync(HttpResponseMessage resp)
+    {
+        Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+        Assert.Equal("text/html", resp.Content.Headers.ContentType?.MediaType);
+        Assert.Equal("utf-8", resp.Content.Headers.ContentType?.CharSet, ignoreCase: true);
+        Assert.Contains("no-store", resp.Headers.CacheControl!.ToString(), StringComparison.Ordinal);
+        Assert.Equal("no-cache", resp.Headers.Pragma.ToString());
+        Assert.Equal("no-referrer", resp.Headers.GetValues("Referrer-Policy").First());
+        Assert.Equal("nosniff", resp.Headers.GetValues("X-Content-Type-Options").First());
+        Assert.Equal("DENY", resp.Headers.GetValues("X-Frame-Options").First());
+        Assert.Equal(
+            "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
+            resp.Headers.GetValues("Content-Security-Policy").First());
+
+        var html = await resp.Content.ReadAsStringAsync();
+        Assert.DoesNotContain("<script", html, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("&amp;amp;", html, StringComparison.OrdinalIgnoreCase);
+
+        var metaMatch = Regex.Match(html, "<meta http-equiv=\"Refresh\" content=\"0; URL=([^\"]+)\" />", RegexOptions.CultureInvariant);
+        Assert.True(metaMatch.Success, "Missing meta Refresh redirect tag.");
+
+        var anchorMatch = Regex.Match(html, "<a[^>]*href=\"([^\"]+)\"[^>]*>Continue</a>", RegexOptions.CultureInvariant);
+        Assert.True(anchorMatch.Success, "Missing fallback Continue anchor link.");
+
+        var metaUrl = WebUtility.HtmlDecode(metaMatch.Groups[1].Value);
+        var anchorUrl = WebUtility.HtmlDecode(anchorMatch.Groups[1].Value);
+        Assert.Equal(metaUrl, anchorUrl);
+        return new Uri(metaUrl);
     }
 
     private async Task<(string Body, HttpStatusCode Status)> SendRawMcpInitializeAsync(string path, string bearerToken)

@@ -2,7 +2,7 @@
 
 ## Brand & Identity
 - **Product Name:** **Muara** (strictly no `"MCP"` suffix in product name, UI headers, logos, or wordmarks).
-- **CLI & Tokens:** Binary `muara` (`Muara.Server` assembly in `v0.2.1`); token prefixes `mur_live_*`, `mur_at_*`, `mur_rt_*`, `mur_sec_*`, `mur_client_*`, `mur_code_*`, `mur_sess_*`.
+- **CLI & Tokens:** Binary `muara` (`Muara.Server` assembly in `v0.2.2`); token prefixes `mur_live_*`, `mur_at_*`, `mur_rt_*`, `mur_sec_*`, `mur_client_*`, `mur_code_*`, `mur_sess_*`.
 - **Visual System:** Obsidian Zinc (`#09090B`), Surface Charcoal (`#18181B`), Electric Sky (`#0EA5E9`), Glacier Blue (`#38BDF8`), Zinc 100 (`#F4F4F5`); typography `Inter` + `JetBrains Mono`.
 
 ## Stack & Architecture (Locked)
@@ -16,7 +16,7 @@
 - `src/Muara.Core` — **Leaf project.** Zero references to `Muara.Proxy` or `Muara.Server`.
 - `src/Muara.Proxy` — References `Muara.Core` only.
 - `src/Muara.Server` — Composition root (`serve`/`--stdio`/`hash-passphrase`/`--version`, embedded Svelte 5 UI from `frontend/` via `MUARA001` guard).
-- `tests/Muara.Tests` — xUnit suite (`100` tests covering Core, Proxy, Server, Embedded UI, DB v2, stdio, DCR, Tool Inspector).
+- `tests/Muara.Tests` — xUnit suite (`103` tests covering Core, Proxy, Server, Embedded UI, DB v2, stdio, DCR, Tool Inspector, OAuth trampoline).
 
 ## Security Invariants
 - **Dual-Port Isolation:** `:8200` public MCP/OAuth/healthz explicit allowlist only (incl. opt-in `POST /oauth/register` DCR, hard 404 on `/`, `/dashboard`, `/admin/*`); `127.0.0.1:8201` localhost-only Admin UI/API/SSE with mandatory Admin Passphrase login + CSRF. Set `Muara__Host__TrustProxyHeaders=true` behind HTTPS reverse proxies.
