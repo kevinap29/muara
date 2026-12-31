@@ -159,6 +159,21 @@ public static class MuaraHostBuilder
             errors.Add("Auth:AdminSessionTtlHours must be at least 1.");
         }
 
+        if (options.Auth.MaxDynamicOAuthClients < 0)
+        {
+            errors.Add("Auth:MaxDynamicOAuthClients must be at least 0.");
+        }
+
+        if (options.Auth.DynamicClientTtlDays < 1)
+        {
+            errors.Add("Auth:DynamicClientTtlDays must be at least 1.");
+        }
+
+        if (options.Auth.DcrRateLimitPerMinute < 1)
+        {
+            errors.Add("Auth:DcrRateLimitPerMinute must be at least 1.");
+        }
+
         if (options.Proxy.HealthProbeIntervalSeconds < ServerConstants.MinHealthProbeIntervalSeconds)
         {
             errors.Add($"Proxy:HealthProbeIntervalSeconds must be at least {ServerConstants.MinHealthProbeIntervalSeconds}.");

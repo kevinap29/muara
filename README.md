@@ -6,16 +6,18 @@ Muara is a self-hosted, single-binary, zero-IdP MCP gateway built on **.NET 10**
 
 ---
 
-## Features (`v0.1.0`)
+## Features (`v0.2.0`)
 
 - **Dual-Port Isolation**
   - Public `:8200`: explicit default-deny allowlist serving `/mcp`, single-segment `/mcp/{profile}`, `/.well-known/*`, `/oauth/*`, and `/healthz` only (hard `404` on `/`, `/assets/*`, `/dashboard`, `/admin/*`, encoded separators, and unknown paths).
   - Admin `127.0.0.1:8201`: localhost-only Operator Dashboard, `/admin/api/*`, and SSE `/admin/api/events` protected by PBKDF2-HMAC-SHA256 passphrase auth (`310_000` iterations), `HttpOnly; SameSite=Strict` cookies, `X-Muara-CSRF`, `Host` allowlist, `Sec-Fetch-Site`, and fail-closed `Origin` checks.
-- **Zero-IdP OAuth 2.1 & PATs**
+- **Zero-IdP OAuth 2.1, DCR & PATs**
   - Built-in RFC 9728 (per-profile Protected Resource Metadata), RFC 8414 (Authorization Server Metadata), PKCE `S256`, atomic single-use auth codes, refresh-token family rotation with reuse revocation, and RFC 7009 `/oauth/revoke`.
+  - Opt-in fail-closed RFC 7591 Dynamic Client Registration (`POST /oauth/register`, default disabled, dedicated IP rate limit, atomic global cap, TTL expiry, and conditional `registration_endpoint` advertisement).
   - Flexible master PATs (`profile_slug = NULL`) or pinned per-profile PATs (`403 PROFILE_SCOPE_MISMATCH` on other profiles).
-- **Virtual Profiles & Lossless Streamable HTTP Proxy**
+- **Virtual Profiles, Streamable HTTP & Isolated `stdio` Upstreams**
   - Serve merged catalogs at `/mcp` (`default`) and custom subsets at `/mcp/{profile}` with collision-safe auto-prefixing (`{slug}__{tool}`), full JSON Schema 2020-12 / `outputSchema` / `StructuredContent` pass-through, bounded cursor pagination, per-upstream timeouts, circuit breaking, HTTP 404 session recovery, and graceful partial availability.
+  - Opt-in `stdio` upstreams (`Muara__Security__AllowStdioUpstreams=true`, fail-closed executable allowlist, shell/LOLBin denylist, `InheritEnvironmentVariables = false`, `workingDir` symlink containment, and redacted bounded stderr ring buffer).
 - **Encrypted Secret Vault & SSRF Defense**
   - Upstream secrets encrypted at rest with `AES-256-GCM` (env override or auto-generated `/data/master.key` `0600`), DNS-rebinding `ConnectCallback` validation, `AllowAutoRedirect = false`, `UseProxy = false`, and permanent blocks on cloud metadata/link-local ranges (`169.254.0.0/16`, `fe80::/10`).
 - **Embedded Operator Dashboard**
@@ -88,8 +90,9 @@ src/Muara.Server    Dual-port Kestrel (:8200 / 127.0.0.1:8201), OAuth 2.1, Admin
 
 CLI commands:
 - `muara serve` (default) — start dual-port gateway (requires `Muara__Security__OwnerPassphraseHash`).
+- `muara --stdio [--profile <slug>]` — run local stdio gateway mode (zero Kestrel ports, no `OwnerPassphraseHash` required, logs on `stderr` only).
 - `muara hash-passphrase` — generate PBKDF2-HMAC-SHA256 hash (`>= 12` chars; exits before touching `/data`).
-- `muara --version` — print version (`0.1.0`).
+- `muara --version` — print version (`0.2.0`).
 
 ### Connecting an MCP Client
 
@@ -112,8 +115,8 @@ Use `/mcp/{profile}` (for example `/mcp/ide`) to expose a scoped Virtual Profile
 
 ## Roadmap
 
-- **`v0.1.0` (Released):** Core & proxy, DB-first SQLite WAL, AES-256-GCM vault, dual-port isolation, static OAuth 2.1 + PKCE `S256`, flexible/pinned PATs, embedded Svelte 5 Operator Dashboard, non-root Docker/Compose, and 75 passing xUnit tests.
-- **`v0.2.0` (Planned):** RFC 7591 Dynamic Client Registration (`POST /oauth/register`, fail-closed opt-in), `muara --stdio` local gateway mode, isolated `stdio` upstreams (`InheritEnvironmentVariables = false`, executable allowlist, redacted stderr ring buffer), and corresponding Dashboard UI controls.
+- **`v0.1.0` (Released):** Core & proxy, DB-first SQLite WAL (`001_init.sql`), AES-256-GCM vault, dual-port isolation, static OAuth 2.1 + PKCE `S256`, flexible/pinned PATs, embedded Svelte 5 Operator Dashboard, non-root Docker/Compose, and 75 passing xUnit tests.
+- **`v0.2.0` (Released):** SQLite DB-first migration `v2` (`002_v020_dcr_and_stdio.sql`), opt-in RFC 7591 Dynamic Client Registration (`POST /oauth/register`), `muara --stdio [--profile <slug>]` local gateway mode, isolated `stdio` upstreams (`InheritEnvironmentVariables = false`, allowlist, redacted stderr ring buffer), `GET /admin/api/capabilities`, Dashboard UI updates, and 96 passing xUnit tests.
 
 ## Documentation
 

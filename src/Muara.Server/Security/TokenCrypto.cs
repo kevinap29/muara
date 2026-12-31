@@ -85,6 +85,32 @@ public static partial class TokenCrypto
     }
 
     /// <summary>
+    /// Computes a per-record randomly salted SHA-256 hash formatted as <c>{saltHex}:{digestHex}</c>
+    /// so client IPs are never stored raw or vulnerable to unsalted rainbow tables.
+    /// </summary>
+    public static string ComputeSaltedSha256(string value)
+    {
+        ArgumentNullException.ThrowIfNull(value);
+        var salt = RandomNumberGenerator.GetBytes(16);
+        var valueBytes = Encoding.UTF8.GetBytes(value);
+        var combined = new byte[salt.Length + 1 + valueBytes.Length];
+        try
+        {
+            salt.CopyTo(combined, 0);
+            combined[salt.Length] = (byte)':';
+            valueBytes.CopyTo(combined, salt.Length + 1);
+            var digest = SHA256.HashData(combined);
+            return $"{Convert.ToHexStringLower(salt)}:{Convert.ToHexStringLower(digest)}";
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(salt);
+            CryptographicOperations.ZeroMemory(valueBytes);
+            CryptographicOperations.ZeroMemory(combined);
+        }
+    }
+
+    /// <summary>
     /// Compares two strings in constant time by hashing both UTF-8 representations before
     /// <see cref="CryptographicOperations.FixedTimeEquals"/> so length differences do not short-circuit.
     /// </summary>

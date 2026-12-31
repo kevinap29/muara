@@ -1,6 +1,6 @@
 import { ApiError } from '../api';
 import { HEADER_NAME_PATTERN, RESERVED_PROFILE_SLUGS, SLUG_PATTERN } from '../constants';
-import type { HealthState } from '../types';
+import type { HealthState, TransportType } from '../types';
 
 export function formatUptime(seconds: number): string {
   const safe = Math.max(0, Math.floor(seconds));
@@ -92,6 +92,18 @@ export function getHealthLabel(state: HealthState | string): string {
     default:
       return 'Unknown';
   }
+}
+
+export function getTransportLabel(transportType: TransportType | string | null | undefined): string {
+  return transportType === 'stdio' ? 'stdio' : 'HTTP';
+}
+
+export function getTransportBadgeClasses(
+  transportType: TransportType | string | null | undefined
+): string {
+  return transportType === 'stdio'
+    ? 'border-violet-500/30 bg-violet-500/10 text-violet-300'
+    : 'border-sky-500/30 bg-sky-500/10 text-sky-300';
 }
 
 export function getDecisionBadgeClasses(decision: string): string {

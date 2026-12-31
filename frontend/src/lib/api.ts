@@ -4,6 +4,7 @@ import type {
   ApiErrorPayload,
   AuditFilter,
   AuditLogDto,
+  CapabilitiesDto,
   CreateOAuthClientRequest,
   CreateOAuthClientResult,
   CreatePatRequest,
@@ -149,6 +150,9 @@ export const api = {
     }),
 
   getOverview: (signal?: AbortSignal) => request<OverviewDto>('/admin/api/overview', { signal }),
+
+  getCapabilities: (signal?: AbortSignal) =>
+    request<CapabilitiesDto>('/admin/api/capabilities', { signal }),
 
   listUpstreams: (signal?: AbortSignal) => request<UpstreamDto[]>('/admin/api/upstreams', { signal }),
 

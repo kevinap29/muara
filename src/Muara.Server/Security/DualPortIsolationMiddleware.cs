@@ -120,6 +120,7 @@ public sealed class DualPortIsolationMiddleware(
             string.Equals(path, "/oauth/authorize", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(path, "/oauth/token", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(path, "/oauth/revoke", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(path, "/oauth/register", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(path, "/mcp", StringComparison.OrdinalIgnoreCase))
         {
             return true;

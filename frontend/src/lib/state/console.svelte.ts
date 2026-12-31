@@ -12,6 +12,7 @@ import type {
   AuditFilter,
   AuditLogDto,
   AuthGateState,
+  CapabilitiesDto,
   OAuthClientDto,
   OverviewDto,
   PatDto,
@@ -35,6 +36,7 @@ export class ConsoleStore {
   activeTab = $state<TabId>('overview');
 
   overview = $state.raw<OverviewDto | null>(null);
+  capabilities = $state.raw<CapabilitiesDto | null>(null);
   upstreams = $state.raw<UpstreamDto[]>([]);
   profiles = $state.raw<ProfileDto[]>([]);
   pats = $state.raw<PatDto[]>([]);
@@ -176,15 +178,21 @@ export class ConsoleStore {
     this.loadingData = true;
     this.dataError = null;
     try {
-      const [overview, upstreams, profiles, pats, oauthClients] = await Promise.all([
+      const capabilitiesPromise = api.getCapabilities().catch((err) => {
+        if (err instanceof ApiError && err.status === 401) throw err;
+        return null;
+      });
+      const [overview, upstreams, profiles, pats, oauthClients, capabilities] = await Promise.all([
         api.getOverview(),
         api.listUpstreams(),
         api.listProfiles(),
         api.listPats(),
-        api.listOAuthClients()
+        api.listOAuthClients(),
+        capabilitiesPromise
       ]);
       if (this.authState !== 'authenticated') return;
       this.overview = overview;
+      this.capabilities = capabilities;
       this.upstreams = upstreams;
       this.profiles = profiles;
       this.pats = pats;
@@ -394,6 +402,7 @@ export class ConsoleStore {
     this.csrfBannerVisible = false;
     this.secretReveal = null;
     this.overview = null;
+    this.capabilities = null;
     this.upstreams = [];
     this.profiles = [];
     this.pats = [];

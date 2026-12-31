@@ -1,11 +1,15 @@
+using System.Data;
 using System.Globalization;
 using System.Text;
 using System.Text.Encodings.Web;
+using System.Text.Json;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.AspNetCore.WebUtilities;
+using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Muara.Core.Common;
 using Muara.Core.Data;
@@ -18,6 +22,24 @@ namespace Muara.Server.Endpoints;
 
 public static class OAuthEndpoints
 {
+    private const int MaxDcrClientNameLength = 128;
+    private const int MaxDcrRedirectUris = 10;
+    private const int MaxDcrListLength = 8;
+    private const int MaxDcrScopeLength = 128;
+
+    private static readonly HashSet<string> AllowedDcrAuthMethods = new(StringComparer.Ordinal)
+    {
+        "none",
+        "client_secret_post",
+        "client_secret_basic"
+    };
+
+    private static readonly HashSet<string> AllowedDcrGrantTypes = new(StringComparer.Ordinal)
+    {
+        "authorization_code",
+        "refresh_token"
+    };
+
     public static string ResolvePublicBaseUrl(MuaraOptions options, BoundPortsState boundPorts)
     {
         var configured = options.Host.PublicBaseUrl;
@@ -77,26 +99,429 @@ public static class OAuthEndpoints
             BoundPortsState boundPorts) =>
         {
             var baseUrl = ResolvePublicBaseUrl(options.Value, boundPorts);
-            return Results.Ok(new
+            var metadata = new Dictionary<string, object?>
             {
-                issuer = baseUrl,
-                authorization_endpoint = $"{baseUrl}/oauth/authorize",
-                token_endpoint = $"{baseUrl}/oauth/token",
-                revocation_endpoint = $"{baseUrl}/oauth/revoke",
-                response_types_supported = new[] { "code" },
-                grant_types_supported = new[] { "authorization_code", "refresh_token" },
-                code_challenge_methods_supported = new[] { "S256" },
-                token_endpoint_auth_methods_supported = new[] { "none", "client_secret_post", "client_secret_basic" },
-                scopes_supported = new[] { ServerConstants.DefaultOAuthScope }
-            });
+                ["issuer"] = baseUrl,
+                ["authorization_endpoint"] = $"{baseUrl}/oauth/authorize",
+                ["token_endpoint"] = $"{baseUrl}/oauth/token",
+                ["revocation_endpoint"] = $"{baseUrl}/oauth/revoke",
+                ["response_types_supported"] = new[] { "code" },
+                ["grant_types_supported"] = new[] { "authorization_code", "refresh_token" },
+                ["code_challenge_methods_supported"] = new[] { "S256" },
+                ["token_endpoint_auth_methods_supported"] = new[] { "none", "client_secret_post", "client_secret_basic" },
+                ["scopes_supported"] = new[] { ServerConstants.DefaultOAuthScope }
+            };
+
+            if (options.Value.Auth.EnableDynamicClientRegistration)
+            {
+                metadata["registration_endpoint"] = $"{baseUrl}/oauth/register";
+            }
+
+            return Results.Ok(metadata);
         });
 
         endpoints.MapGet("/oauth/authorize", HandleAuthorizeGetAsync);
         endpoints.MapPost("/oauth/authorize", HandleAuthorizePostAsync);
         endpoints.MapPost("/oauth/token", HandleTokenPostAsync);
         endpoints.MapPost("/oauth/revoke", HandleRevokePostAsync);
+        endpoints.MapPost("/oauth/register", HandleRegisterPostAsync);
 
         return endpoints;
+    }
+
+    private static async Task<IResult> HandleRegisterPostAsync(
+        HttpContext context,
+        IDbContextFactory<MuaraDbContext> dbContextFactory,
+        DcrRateLimiter dcrRateLimiter,
+        IAuditLogWriter auditLogWriter,
+        ILoggerFactory loggerFactory,
+        IOptions<MuaraOptions> options,
+        CancellationToken ct)
+    {
+        SetNoStoreHeaders(context.Response);
+
+        var logger = loggerFactory.CreateLogger("Muara.OAuthEndpoints");
+        var authOptions = options.Value.Auth;
+        if (!authOptions.EnableDynamicClientRegistration)
+        {
+            logger.LogDebug("Dynamic client registration rejected: DCR is disabled ({TraceId}).", context.TraceIdentifier);
+            return OAuthError(
+                StatusCodes.Status403Forbidden,
+                MuaraConstants.ErrorCodes.DcrDisabled,
+                "Dynamic client registration is disabled.");
+        }
+
+        var ipKey = ClientIpResolver.ResolveClientIpKey(context, options.Value.Host);
+        if (!dcrRateLimiter.TryReserveAttempt(ipKey, out var retryAfter))
+        {
+            context.Response.Headers.RetryAfter = retryAfter.ToString(CultureInfo.InvariantCulture);
+            logger.LogDebug("Dynamic client registration rejected: rate limit exceeded ({TraceId}).", context.TraceIdentifier);
+            return OAuthError(
+                StatusCodes.Status429TooManyRequests,
+                MuaraConstants.ErrorCodes.DcrQuotaExceeded,
+                "Dynamic client registration rate limit exceeded.");
+        }
+
+        var parsed = await TryParseDcrRequestAsync(context.Request, authOptions.AllowedRedirectUriPatterns, ct)
+            .ConfigureAwait(false);
+        if (!parsed.Success)
+        {
+            return OAuthError(StatusCodes.Status400BadRequest, parsed.ErrorCode!, parsed.ErrorDescription!);
+        }
+
+        var maxClients = Math.Max(0, authOptions.MaxDynamicOAuthClients);
+        var ttlDays = Math.Clamp(authOptions.DynamicClientTtlDays, 1, 365);
+        var now = DateTimeOffset.UtcNow;
+        var expiresUtc = now.AddDays(ttlDays);
+        var isConfidential = !string.Equals(parsed.TokenEndpointAuthMethod, "none", StringComparison.Ordinal);
+        var clientId = TokenCrypto.GenerateClientId();
+        var clientSecret = isConfidential ? TokenCrypto.GenerateClientSecret() : null;
+        var quotaExceeded = false;
+
+        // Release DB context and write lock BEFORE writing audit log (AuditLogWriter opens its own DbContext).
+        await using (var db = await dbContextFactory.CreateDbContextAsync(ct).ConfigureAwait(false))
+        {
+            var conn = db.Database.GetDbConnection();
+            if (conn.State != ConnectionState.Open)
+            {
+                await conn.OpenAsync(ct).ConfigureAwait(false);
+            }
+
+            if (conn is SqliteConnection sqliteConn)
+            {
+                await using var tx = sqliteConn.BeginTransaction(deferred: false);
+                await db.Database.UseTransactionAsync(tx, ct).ConfigureAwait(false);
+
+                quotaExceeded = await IsDynamicClientQuotaReachedAsync(db, maxClients, now, ct).ConfigureAwait(false);
+                if (!quotaExceeded)
+                {
+                    db.OAuthClients.Add(BuildDynamicClientEntity(clientId, clientSecret, parsed, ipKey, now, expiresUtc));
+                    await db.SaveChangesAsync(ct).ConfigureAwait(false);
+                    await tx.CommitAsync(ct).ConfigureAwait(false);
+                }
+            }
+            else
+            {
+                await using var tx = await db.Database.BeginTransactionAsync(ct).ConfigureAwait(false);
+                quotaExceeded = await IsDynamicClientQuotaReachedAsync(db, maxClients, now, ct).ConfigureAwait(false);
+                if (!quotaExceeded)
+                {
+                    db.OAuthClients.Add(BuildDynamicClientEntity(clientId, clientSecret, parsed, ipKey, now, expiresUtc));
+                    await db.SaveChangesAsync(ct).ConfigureAwait(false);
+                    await tx.CommitAsync(ct).ConfigureAwait(false);
+                }
+            }
+        }
+
+        if (quotaExceeded)
+        {
+            await auditLogWriter.WriteAsync(new AuditLogEntry(
+                context.TraceIdentifier,
+                ServerConstants.ActorTypes.Anonymous,
+                ProfileSlug: null,
+                UpstreamSlug: null,
+                ToolName: null,
+                ServerConstants.Decisions.Deny,
+                MuaraConstants.ErrorCodes.DcrQuotaExceeded,
+                0,
+                "Dynamic client registration rejected: active client quota reached."), ct).ConfigureAwait(false);
+
+            return OAuthError(
+                StatusCodes.Status429TooManyRequests,
+                MuaraConstants.ErrorCodes.DcrQuotaExceeded,
+                "Maximum dynamic OAuth client quota reached.");
+        }
+
+        await auditLogWriter.WriteAsync(new AuditLogEntry(
+            context.TraceIdentifier,
+            ServerConstants.ActorTypes.Anonymous,
+            ProfileSlug: null,
+            UpstreamSlug: null,
+            ToolName: null,
+            ServerConstants.Decisions.Allow,
+            ErrorCode: null,
+            0,
+            $"Dynamic OAuth client '{clientId}' registered ({parsed.TokenEndpointAuthMethod})."), ct).ConfigureAwait(false);
+
+        var response = new Dictionary<string, object?>
+        {
+            ["client_id"] = clientId,
+            ["client_id_issued_at"] = now.ToUnixTimeSeconds(),
+            ["client_name"] = parsed.ClientName,
+            ["redirect_uris"] = parsed.RedirectUris,
+            ["token_endpoint_auth_method"] = parsed.TokenEndpointAuthMethod,
+            ["grant_types"] = parsed.GrantTypes,
+            ["response_types"] = parsed.ResponseTypes
+        };
+
+        if (isConfidential)
+        {
+            response["client_secret"] = clientSecret;
+            response["client_secret_expires_at"] = expiresUtc.ToUnixTimeSeconds();
+        }
+
+        return Results.Json(response, statusCode: StatusCodes.Status201Created);
+    }
+
+    private static async Task<bool> IsDynamicClientQuotaReachedAsync(
+        MuaraDbContext db,
+        int maxClients,
+        DateTimeOffset nowUtc,
+        CancellationToken ct)
+    {
+        var candidateExpiries = await db.OAuthClients
+            .AsNoTracking()
+            .Where(c => c.IsDynamic && c.RevokedUtc == null)
+            .Select(c => c.ExpiresUtc)
+            .ToListAsync(ct)
+            .ConfigureAwait(false);
+
+        var activeCount = candidateExpiries.Count(exp => !IsExpiredUtc(exp, nowUtc));
+        return activeCount >= maxClients;
+    }
+
+    private static OAuthClientEntity BuildDynamicClientEntity(
+        string clientId,
+        string? clientSecret,
+        DcrParseResult parsed,
+        string ipKey,
+        DateTimeOffset now,
+        DateTimeOffset expiresUtc) => new()
+        {
+            ClientId = clientId,
+            ClientName = parsed.ClientName!,
+            ClientSecretHash = clientSecret is null ? null : TokenCrypto.ComputeSha256Hex(clientSecret),
+            RedirectUrisJson = JsonSerializer.Serialize(parsed.RedirectUris),
+            AllowedProfileSlug = null,
+            IsDynamic = true,
+            TokenEndpointAuthMethod = parsed.TokenEndpointAuthMethod!,
+            ExpiresUtc = expiresUtc.ToString("O", CultureInfo.InvariantCulture),
+            ClientIpHash = TokenCrypto.ComputeSaltedSha256(ipKey),
+            CreatedUtc = now.ToString("O", CultureInfo.InvariantCulture),
+            RevokedUtc = null
+        };
+
+    private static async Task<DcrParseResult> TryParseDcrRequestAsync(
+        HttpRequest request,
+        IReadOnlyList<string> allowedPatterns,
+        CancellationToken ct)
+    {
+        if (!request.HasJsonContentType())
+        {
+            return DcrParseResult.Fail("invalid_client_metadata", "JSON content type required.");
+        }
+
+        JsonDocument doc;
+        try
+        {
+            doc = await JsonDocument.ParseAsync(
+                request.Body,
+                new JsonDocumentOptions { MaxDepth = 8 },
+                ct).ConfigureAwait(false);
+        }
+        catch (JsonException)
+        {
+            return DcrParseResult.Fail("invalid_client_metadata", "Request body must be valid JSON.");
+        }
+
+        using (doc)
+        {
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+            {
+                return DcrParseResult.Fail("invalid_client_metadata", "Request body must be a JSON object.");
+            }
+
+            if (!root.TryGetProperty("client_name", out var clientNameEl) ||
+                clientNameEl.ValueKind != JsonValueKind.String)
+            {
+                return DcrParseResult.Fail("invalid_client_metadata", "client_name must be a non-empty string.");
+            }
+
+            var clientName = clientNameEl.GetString()?.Trim();
+            if (string.IsNullOrEmpty(clientName) ||
+                clientName.Length > MaxDcrClientNameLength ||
+                ContainsControlChars(clientName))
+            {
+                return DcrParseResult.Fail("invalid_client_metadata", "client_name is empty, too long, or contains invalid characters.");
+            }
+
+            if (!root.TryGetProperty("redirect_uris", out var redirectUrisEl) ||
+                redirectUrisEl.ValueKind != JsonValueKind.Array)
+            {
+                return DcrParseResult.Fail("invalid_redirect_uri", "redirect_uris must be a non-empty array of strings.");
+            }
+
+            var rawRedirectCount = redirectUrisEl.GetArrayLength();
+            if (rawRedirectCount is < 1 or > MaxDcrRedirectUris)
+            {
+                return DcrParseResult.Fail("invalid_redirect_uri", $"redirect_uris must contain between 1 and {MaxDcrRedirectUris} entries.");
+            }
+
+            var redirectUris = new List<string>(rawRedirectCount);
+            var seenUris = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var item in redirectUrisEl.EnumerateArray())
+            {
+                if (item.ValueKind != JsonValueKind.String)
+                {
+                    return DcrParseResult.Fail("invalid_redirect_uri", "Every redirect_uri must be a string.");
+                }
+
+                var trimmedUri = item.GetString()?.Trim();
+                if (string.IsNullOrEmpty(trimmedUri) || trimmedUri.Contains('*', StringComparison.Ordinal))
+                {
+                    return DcrParseResult.Fail("invalid_redirect_uri", "Redirect URI must not be empty or contain wildcards.");
+                }
+
+                if (!RedirectUriValidator.TryValidateRedirectUri(trimmedUri, allowedPatterns, out _, out var uriError))
+                {
+                    return DcrParseResult.Fail("invalid_redirect_uri", uriError ?? "Redirect URI is not permitted.");
+                }
+
+                if (seenUris.Add(trimmedUri))
+                {
+                    redirectUris.Add(trimmedUri);
+                }
+            }
+
+            var authMethod = "none";
+            if (root.TryGetProperty("token_endpoint_auth_method", out var authMethodEl) &&
+                authMethodEl.ValueKind != JsonValueKind.Null)
+            {
+                if (authMethodEl.ValueKind != JsonValueKind.String)
+                {
+                    return DcrParseResult.Fail("invalid_client_metadata", "token_endpoint_auth_method must be a string.");
+                }
+
+                var candidate = authMethodEl.GetString()?.Trim() ?? string.Empty;
+                if (!AllowedDcrAuthMethods.Contains(candidate))
+                {
+                    return DcrParseResult.Fail(
+                        "invalid_client_metadata",
+                        "token_endpoint_auth_method must be 'none', 'client_secret_post', or 'client_secret_basic'.");
+                }
+
+                authMethod = candidate;
+            }
+
+            IReadOnlyList<string> grantTypes = ["authorization_code", "refresh_token"];
+            if (root.TryGetProperty("grant_types", out var grantTypesEl) &&
+                grantTypesEl.ValueKind != JsonValueKind.Null)
+            {
+                if (!TryParseBoundedStringArray(grantTypesEl, MaxDcrListLength, out var parsedGrants) ||
+                    parsedGrants.Count == 0 ||
+                    parsedGrants.Any(g => !AllowedDcrGrantTypes.Contains(g)) ||
+                    !parsedGrants.Contains("authorization_code", StringComparer.Ordinal))
+                {
+                    return DcrParseResult.Fail(
+                        "invalid_client_metadata",
+                        "grant_types must contain 'authorization_code' and optionally 'refresh_token'.");
+                }
+
+                grantTypes = parsedGrants;
+            }
+
+            IReadOnlyList<string> responseTypes = ["code"];
+            if (root.TryGetProperty("response_types", out var responseTypesEl) &&
+                responseTypesEl.ValueKind != JsonValueKind.Null)
+            {
+                if (!TryParseBoundedStringArray(responseTypesEl, MaxDcrListLength, out var parsedResponses) ||
+                    parsedResponses.Count != 1 ||
+                    !string.Equals(parsedResponses[0], "code", StringComparison.Ordinal))
+                {
+                    return DcrParseResult.Fail("invalid_client_metadata", "Only response_types=['code'] is supported.");
+                }
+
+                responseTypes = parsedResponses;
+            }
+
+            if (root.TryGetProperty("scope", out var scopeEl) &&
+                scopeEl.ValueKind != JsonValueKind.Null)
+            {
+                if (scopeEl.ValueKind != JsonValueKind.String)
+                {
+                    return DcrParseResult.Fail("invalid_client_metadata", "scope must be a string.");
+                }
+
+                var scopeRaw = scopeEl.GetString()?.Trim() ?? string.Empty;
+                if (scopeRaw.Length > MaxDcrScopeLength || ContainsControlChars(scopeRaw))
+                {
+                    return DcrParseResult.Fail("invalid_client_metadata", "scope exceeds maximum length or contains invalid characters.");
+                }
+
+                if (scopeRaw.Length > 0)
+                {
+                    var tokens = scopeRaw.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                    if (tokens.Any(t => !string.Equals(t, ServerConstants.DefaultOAuthScope, StringComparison.Ordinal)))
+                    {
+                        return DcrParseResult.Fail("invalid_client_metadata", "Requested scope is not supported.");
+                    }
+                }
+            }
+
+            return DcrParseResult.Ok(clientName, redirectUris, authMethod, grantTypes, responseTypes);
+        }
+    }
+
+    private static bool TryParseBoundedStringArray(
+        JsonElement element,
+        int maxCount,
+        out List<string> values)
+    {
+        values = [];
+        if (element.ValueKind != JsonValueKind.Array || element.GetArrayLength() > maxCount)
+        {
+            return false;
+        }
+
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var item in element.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.String)
+            {
+                return false;
+            }
+
+            var value = item.GetString()?.Trim();
+            if (string.IsNullOrEmpty(value) || ContainsControlChars(value))
+            {
+                return false;
+            }
+
+            if (seen.Add(value))
+            {
+                values.Add(value);
+            }
+        }
+
+        return true;
+    }
+
+    private static bool ContainsControlChars(string value)
+    {
+        foreach (var ch in value)
+        {
+            if (char.IsControl(ch))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsClientExpired(OAuthClientEntity client, DateTimeOffset nowUtc) =>
+        IsExpiredUtc(client.ExpiresUtc, nowUtc);
+
+    internal static bool IsExpiredUtc(string? rawUtc, DateTimeOffset nowUtc)
+    {
+        if (string.IsNullOrWhiteSpace(rawUtc))
+        {
+            return false;
+        }
+
+        return !DateTimeOffset.TryParse(rawUtc, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var parsed) ||
+               parsed <= nowUtc;
     }
 
     private static object BuildProtectedResourceMetadata(string baseUrl, string resource) => new
@@ -360,7 +785,7 @@ public static class OAuthEndpoints
             .FirstOrDefaultAsync(c => c.ClientId == clientAuth.ClientId && c.RevokedUtc == null, ct)
             .ConfigureAwait(false);
 
-        if (client is null || !ValidateClientSecret(client, clientAuth.ClientSecret))
+        if (client is null || IsClientExpired(client, DateTimeOffset.UtcNow) || !ValidateClientAuthentication(client, clientAuth))
         {
             rateLimiter.RecordFailure(ipKey);
             context.Response.Headers.WWWAuthenticate = "Basic realm=\"muara\"";
@@ -657,12 +1082,14 @@ public static class OAuthEndpoints
                     DateTimeOffset.TryParse(bearerRow.ExpiresUtc, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var bearerExpiry) &&
                     bearerExpiry > now)
                 {
-                    var clientActive = await db.OAuthClients
+                    var clientMeta = await db.OAuthClients
                         .AsNoTracking()
-                        .AnyAsync(c => c.ClientId == bearerRow.ClientId && c.RevokedUtc == null, ct)
+                        .Where(c => c.ClientId == bearerRow.ClientId && c.RevokedUtc == null)
+                        .Select(c => new { c.ExpiresUtc })
+                        .FirstOrDefaultAsync(ct)
                         .ConfigureAwait(false);
 
-                    if (clientActive)
+                    if (clientMeta is not null && !IsExpiredUtc(clientMeta.ExpiresUtc, now))
                     {
                         authorizedClientId = bearerRow.ClientId;
                     }
@@ -703,7 +1130,7 @@ public static class OAuthEndpoints
                 .FirstOrDefaultAsync(c => c.ClientId == clientAuth.ClientId && c.RevokedUtc == null, ct)
                 .ConfigureAwait(false);
 
-            if (client is null || !ValidateClientSecret(client, clientAuth.ClientSecret))
+            if (client is null || IsClientExpired(client, DateTimeOffset.UtcNow) || !ValidateClientAuthentication(client, clientAuth))
             {
                 var blocked = rateLimiter.RecordFailure(ipKey);
                 if (blocked && rateLimiter.IsRateLimited(ipKey, out var retryNow))
@@ -851,6 +1278,11 @@ public static class OAuthEndpoints
         if (client is null)
         {
             return AuthorizeValidationResult.Fail(StatusCodes.Status400BadRequest, "invalid_client", "Unknown or revoked client_id.");
+        }
+
+        if (IsClientExpired(client, DateTimeOffset.UtcNow))
+        {
+            return AuthorizeValidationResult.Fail(StatusCodes.Status400BadRequest, "invalid_client", "Client registration has expired.");
         }
 
         var registeredUris = OAuthClientJsonHelper.DeserializeRedirectUris(client.RedirectUrisJson);
@@ -1020,7 +1452,7 @@ public static class OAuthEndpoints
                 return ClientCredentialsResult.Fail(StatusCodes.Status401Unauthorized, "invalid_client", "Missing client_id.");
             }
 
-            return ClientCredentialsResult.Ok(basicClientId, basicClientSecret);
+            return ClientCredentialsResult.Ok(basicClientId, basicClientSecret, ClientAuthSources.Basic);
         }
 
         if (string.IsNullOrWhiteSpace(formClientId))
@@ -1028,24 +1460,48 @@ public static class OAuthEndpoints
             return ClientCredentialsResult.Fail(StatusCodes.Status401Unauthorized, "invalid_client", "Missing client_id.");
         }
 
-        return ClientCredentialsResult.Ok(formClientId, formClientSecret);
+        return ClientCredentialsResult.Ok(
+            formClientId,
+            formClientSecret,
+            hasFormSecret ? ClientAuthSources.Post : ClientAuthSources.None);
     }
 
-    private static bool ValidateClientSecret(OAuthClientEntity client, string? suppliedSecret)
+    private static bool ValidateClientAuthentication(OAuthClientEntity client, ClientCredentialsResult auth)
     {
-        if (client.ClientSecretHash is null)
+        if (client.IsDynamic)
         {
-            // Public PKCE client must not present a non-empty secret.
-            return string.IsNullOrEmpty(suppliedSecret);
+            return client.TokenEndpointAuthMethod switch
+            {
+                "none" => string.Equals(auth.AuthSource, ClientAuthSources.None, StringComparison.Ordinal) &&
+                          client.ClientSecretHash is null &&
+                          string.IsNullOrEmpty(auth.ClientSecret),
+                "client_secret_post" => string.Equals(auth.AuthSource, ClientAuthSources.Post, StringComparison.Ordinal) &&
+                                        VerifySecretHash(client.ClientSecretHash, auth.ClientSecret),
+                "client_secret_basic" => string.Equals(auth.AuthSource, ClientAuthSources.Basic, StringComparison.Ordinal) &&
+                                         VerifySecretHash(client.ClientSecretHash, auth.ClientSecret),
+                _ => false
+            };
         }
 
-        if (string.IsNullOrEmpty(suppliedSecret))
+        // Non-dynamic clients (including migrated v1 rows whose column defaulted to 'none')
+        // preserve v0.1.0 enforcement strictly based on ClientSecretHash presence.
+        if (client.ClientSecretHash is null)
+        {
+            return string.IsNullOrEmpty(auth.ClientSecret);
+        }
+
+        return VerifySecretHash(client.ClientSecretHash, auth.ClientSecret);
+    }
+
+    private static bool VerifySecretHash(string? storedHash, string? suppliedSecret)
+    {
+        if (string.IsNullOrEmpty(storedHash) || string.IsNullOrEmpty(suppliedSecret))
         {
             return false;
         }
 
         var suppliedHash = TokenCrypto.ComputeSha256Hex(suppliedSecret);
-        return TokenCrypto.FixedTimeEquals(suppliedHash, client.ClientSecretHash);
+        return TokenCrypto.FixedTimeEquals(suppliedHash, storedHash);
     }
 
     private static IResult RenderConsentHtml(
@@ -1233,18 +1689,48 @@ public static class OAuthEndpoints
             new(false, statusCode, errorCode, description, null, null, null);
     }
 
+    private static class ClientAuthSources
+    {
+        public const string None = "none";
+        public const string Basic = "client_secret_basic";
+        public const string Post = "client_secret_post";
+    }
+
+    private sealed record DcrParseResult(
+        bool Success,
+        string? ErrorCode,
+        string? ErrorDescription,
+        string? ClientName,
+        IReadOnlyList<string>? RedirectUris,
+        string? TokenEndpointAuthMethod,
+        IReadOnlyList<string>? GrantTypes,
+        IReadOnlyList<string>? ResponseTypes)
+    {
+        public static DcrParseResult Ok(
+            string clientName,
+            IReadOnlyList<string> redirectUris,
+            string tokenEndpointAuthMethod,
+            IReadOnlyList<string> grantTypes,
+            IReadOnlyList<string> responseTypes) =>
+            new(true, null, null, clientName, redirectUris, tokenEndpointAuthMethod, grantTypes, responseTypes);
+
+        public static DcrParseResult Fail(string errorCode, string errorDescription) =>
+            new(false, errorCode, errorDescription, null, null, null, null, null);
+    }
+
     private sealed record ClientCredentialsResult(
         bool Success,
         int StatusCode,
         string? ErrorCode,
         string? ErrorDescription,
         string? ClientId,
-        string? ClientSecret)
+        string? ClientSecret,
+        string AuthSource)
     {
-        public static ClientCredentialsResult Ok(string clientId, string? clientSecret) =>
-            new(true, StatusCodes.Status200OK, null, null, clientId, clientSecret);
+        public static ClientCredentialsResult Ok(string clientId, string? clientSecret, string authSource) =>
+            new(true, StatusCodes.Status200OK, null, null, clientId, clientSecret, authSource);
 
         public static ClientCredentialsResult Fail(int statusCode, string errorCode, string description) =>
-            new(false, statusCode, errorCode, description, null, null);
+            new(false, statusCode, errorCode, description, null, null, ClientAuthSources.None);
     }
 }

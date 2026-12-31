@@ -1,4 +1,5 @@
 export type AuthType = 'none' | 'bearer' | 'custom_header';
+export type TransportType = 'streamable_http' | 'stdio';
 export type ToolPrefixMode = 'none' | 'prefix' | 'auto';
 export type HealthState = 'unknown' | 'online' | 'degraded' | 'offline' | 'paused';
 export type AuditDecision = 'allow' | 'deny' | 'error';
@@ -36,11 +37,28 @@ export interface OverviewDto {
   allowPrivateNetworkUpstreams: boolean;
 }
 
+export interface CapabilitiesDto {
+  version: string;
+  allowStdioUpstreams: boolean;
+  allowedStdioCommands: string[];
+  enableDynamicClientRegistration: boolean;
+  maxDynamicOAuthClients: number;
+  dynamicClientTtlDays: number;
+  dcrRateLimitPerMinute: number;
+  registrationEndpoint: string | null;
+}
+
 export interface UpstreamDto {
   id: string;
   slug: string;
   displayName: string;
   url: string;
+  transportType: TransportType;
+  stdioCommand?: string | null;
+  stdioArgs?: string[] | null;
+  stdioWorkingDir?: string | null;
+  stdioEnv?: Record<string, string> | null;
+  hasEnvSecrets: boolean;
   enabled: boolean;
   authType: AuthType;
   authHeaderName: string | null;
@@ -57,7 +75,14 @@ export interface UpstreamDto {
 export interface UpsertUpstreamRequest {
   slug: string;
   displayName: string;
-  url: string;
+  url?: string | null;
+  transportType?: TransportType;
+  stdioCommand?: string | null;
+  stdioArgs?: string[] | null;
+  stdioWorkingDir?: string | null;
+  stdioEnv?: Record<string, string> | null;
+  stdioSecretEnv?: Record<string, string> | null;
+  clearEnvSecrets?: boolean;
   enabled: boolean;
   authType: AuthType;
   authHeaderName: string | null;
@@ -126,6 +151,9 @@ export interface OAuthClientDto {
   hasClientSecret: boolean;
   redirectUris: string[];
   allowedProfileSlug: string | null;
+  isDynamic: boolean;
+  tokenEndpointAuthMethod: string;
+  expiresUtc?: string | null;
   createdUtc: string;
   revokedUtc: string | null;
 }
@@ -154,6 +182,7 @@ export interface AuditLogDto {
   actorType: string;
   profileSlug: string | null;
   upstreamSlug: string | null;
+  transportType?: TransportType | null;
   toolName: string | null;
   decision: string;
   errorCode: string | null;

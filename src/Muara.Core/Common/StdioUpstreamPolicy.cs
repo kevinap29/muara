@@ -65,6 +65,7 @@ public static class StdioUpstreamPolicy
         "LD_LIBRARY_PATH",
         "DYLD_INSERT_LIBRARIES",
         "NODE_OPTIONS",
+        "PYTHONPATH",
         "PYTHONSTARTUP",
         "DOTNET_STARTUP_HOOKS",
         "DOTNET_ADDITIONAL_DEPS",
@@ -427,7 +428,7 @@ public static class StdioUpstreamPolicy
             {
                 return Result<IReadOnlyDictionary<string, string>>.Failure(
                     MuaraConstants.ErrorCodes.ValidationFailed,
-                    $"{label} must not override reserved Muara security environment variables.");
+                    $"{label} must not override reserved or dangerous environment variables.");
             }
 
             if (!seen.Add(key))

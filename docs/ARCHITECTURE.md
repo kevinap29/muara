@@ -1,4 +1,4 @@
-# Muara — Architecture Overview (`v0.1.0` — Complete)
+# Muara — Architecture Overview (`v0.2.0` — Complete)
 
 **Muara** is a self-hosted, single-binary, zero-IdP MCP gateway built on `.NET 10` (`net10.0`) and DB-first SQLite WAL. It unifies 24/7 VPS upstreams and intermittent local upstreams behind one OAuth 2.1 entry point and Virtual Profiles (`/mcp`, `/mcp/{profile}`).
 
@@ -15,17 +15,18 @@ src/Muara.Proxy     (references Muara.Core only)
   ^
 src/Muara.Server    (Dual-port Kestrel, OAuth 2.1, PATs, Admin API, SSE, CLI, embedded UI)
 
-tests/Muara.Tests   (xUnit unit & Kestrel Streamable HTTP / embedded UI integration tests — 75 tests)
+tests/Muara.Tests   (xUnit unit & Kestrel Streamable HTTP / stdio / DCR / UI tests — 96 tests)
+tests/Muara.Tests.FakeStdioServer (zero-NuGet net10.0 fake JSON-RPC subprocess for stdio tests)
 frontend/           (Svelte 5 Runes + Tailwind v4 + Vite 8 Rolldown -> embedded src/Muara.Server/wwwroot/)
 deploy/             (3-stage non-root Dockerfile 10001:10001 + docker-compose.yml + .env.example)
-db/migrations/      (DB-first idempotent SQLite schema: 001_init.sql)
+db/migrations/      (DB-first sequential SQLite schema: 001_init.sql -> 002_v020_dcr_and_stdio.sql)
 ```
 
 ### `src/Muara.Core`
 - **Primitives & Config:** `MuaraVersion`, `MuaraConstants`, `MuaraError`, `Result` / `Result<T>`, `MuaraOptions`, `MuaraOptionsBinder` (replace semantics + fail-closed `[]` arrays).
 - **Security & Redaction:** `OutputRedactor` (`Bearer`, `mur_*`, `haspra_*`, `vlt_*`, `PRIVATE KEY`), `UpstreamUrlValidator` (SSRF policy), `AesGcmSecretVault` (`AES-256-GCM`, env master key or `/data/master.key` `0600`).
 - **CQRS / VSA:** Custom `IMediator` (registered `Scoped`) + `ValidationBehavior` (`FluentValidation`), vertical slices under `Features/Upstreams/` and `Features/Profiles/` (diff-based profile upstream reconciliation).
-- **Persistence (DB-First Strict):** `db/migrations/001_init.sql` embedded into `Muara.Core` and executed idempotently by `DbFirstSchemaInitializer` (`SqliteCacheMode.Default`, canonicalized `MuaraOptions.ResolveDataDirectory`). EF Core (`MuaraDbContext`) is strictly query/mapping only — FK and index metadata match `001_init.sql`; EF Core Code-First migrations and direct DB CLIs (`sqlite3`) are forbidden.
+- **Persistence (DB-First Strict):** Sequential embedded `db/migrations/001_init.sql` + `002_v020_dcr_and_stdio.sql` (`PRAGMA user_version = 2`) executed per migration inside a transaction by `DbFirstSchemaInitializer` (`0->1->2`, `1->2`, `>=2` no-op, `>2` fail-fast). EF Core (`MuaraDbContext`) is strictly query/mapping only; EF Core Code-First migrations and direct DB CLIs (`sqlite3`) are forbidden.
   - Tables (9): `upstreams`, `profiles`, `profile_upstreams`, `pats`, `oauth_clients`, `oauth_auth_codes`, `oauth_tokens`, `admin_sessions`, `audit_logs`.
   - Seed: `prof_default` (`slug = 'default'`, mapped to `/mcp`).
   - Pragmas via `SqlitePragmaConnectionInterceptor`: `busy_timeout = 5000`, `synchronous = NORMAL`, `foreign_keys = ON` (`journal_mode = WAL` set during initialization).
@@ -37,6 +38,7 @@ db/migrations/      (DB-first idempotent SQLite schema: 001_init.sql)
 - `UpstreamCircuitBreaker`: Per-upstream health state machine (`unknown` -> `online` / `degraded` / `offline` / `paused`) with clean `Remove(slug)`.
 - `ToolCatalogAggregator`: Virtual Profile catalog assembly, per-upstream singleflight refresh with monotonic generation guard, full metadata fingerprinting, graceful partial availability, health persistence, and `CatalogChanged` notification hook.
 - `McpErrorResultBuilder`: Structured `CallToolResult { IsError = true }` payload (`errorCode`, `upstream`, `profile`, `message`, `retryable`) with zero raw `ex.Message` and zero-wire-impact `ConditionalWeakTable` tagging (`IsGatewayError`).
+- `StdioUpstreamClient`, `StdioStderrRingBuffer` & `CompositeUpstreamProxyClient`: Opt-in isolated `stdio` subprocess transport (`InheritEnvironmentVariables = false`, `GetDefaultEnvironmentVariables()`, `StdioUpstreamPolicy`, bounded redacted stderr ring buffer `64` lines / `256` B, `JsonException` eviction, race-free dispose); routes `streamable_http` vs `stdio` behind `IUpstreamProxyClient`.
 
 ### `src/Muara.Server`
 - **CLI & Host (`Program.cs`, `MuaraHostBuilder.cs`, `Cli/`):** `muara --version`, `muara hash-passphrase` (PBKDF2-HMAC-SHA256, `310_000` iterations, masked/stdin, exits **before** DB/`master.key`), and `muara serve` (fail-closed on missing/invalid `OwnerPassphraseHash`, `PublicPort != AdminPort`, `1 MiB` body cap, `AddServerHeader = false`).
@@ -45,12 +47,15 @@ db/migrations/      (DB-first idempotent SQLite schema: 001_init.sql)
 - **Admin API, SSE & Probes:** `/admin/api/{auth,overview,upstreams,profiles,pats,oauth-clients,audit,events}` (reserved profile slugs `sse`/`message`, atomic profile delete + token/code revoke); SSE via `TypedResults.ServerSentEvents` (cap `32` total / `8` per session, `X-Accel-Buffering: no`, `20s` heartbeat, logout disconnect); `UpstreamHealthProbeService` polling + hourly retention pruning (`oauth_auth_codes` >1d, `admin_sessions` >7d, `audit_logs` >30d).
 - **Embedded Operator Dashboard (`AdminUiAssets.cs`, `frontend/`):** Standalone Svelte 5.63+ Runes + Tailwind CSS v4 + Vite 8 Rolldown SPA (`codeSplitting: false`, `cssCodeSplit: false`, `strip-crossorigin`) compiled deterministically into 3 `.gitignored` embedded files (`index.html`, `css/app.css`, `js/app.js`) guarded by MSBuild `VerifyEmbeddedAdminUi` (`MUARA001`). `GET /` serves per-request CSPRNG CSP nonces + `?v=` cache-busting; `GET /assets/{*path}` allowlists strictly those 2 assets (hard `404` on misses and on `:8200`). 5 tabs (`Overview`, `Upstreams`, `Profiles`, `Auth & Connectors`, `Live Audit`) with `<svelte:boundary>`, `{@attach}` `<dialog>`s, and `Object.create(null)` SSE `audit_entry` deduplication (cap `200`).
 
-## Locked `v0.1.0` Structured Error Codes
+## Locked `v0.2.0` Structured Error Codes
 - `UPSTREAM_OFFLINE`, `UPSTREAM_PAUSED`, `UPSTREAM_TIMEOUT`, `UPSTREAM_PROTOCOL_ERROR`
 - `PROFILE_NOT_FOUND`, `PROFILE_SCOPE_MISMATCH` (auth layer `403`), `TOOL_NOT_FOUND`
 - `VALIDATION_FAILED`, `CONFLICT`, `NOT_FOUND`, `SSRF_BLOCKED`, `SECRET_VAULT_ERROR`
+- `DCR_DISABLED` (`403`), `DCR_QUOTA_EXCEEDED` (`429`), `STDIO_DISABLED` (`403`), `STDIO_COMMAND_BLOCKED` (`400`), `INVALID_WORKING_DIRECTORY` (`400`)
 
-## 3-PR `v0.1.0` Roadmap (Complete)
+## Release Roadmap (`v0.1.0` & `v0.2.0` Complete)
 1. **PR 1 (`feat/v0.1-core-proxy-profiles-and-vault` — MERGED `6c5d016`):** Repo scaffold, DB-first SQLite WAL (`001_init.sql`), leaf `Muara.Core`, `AesGcmSecretVault`, `Muara.Proxy`, and xUnit + in-memory Kestrel integration tests (`40` tests).
 2. **PR 2 (`feat/v0.1-dual-port-oauth21-and-admin-api` — MERGED `1e0148d`):** `Muara.Server` dual-port Kestrel (`:8200` public MCP/OAuth/healthz vs `127.0.0.1:8201` Admin UI/API/SSE), static OAuth 2.1 clients + PKCE `S256` + refresh family rotation, flexible/pinned PATs, rate limiter/CSP/Origin/XFF guards, CLI (`serve`, `hash-passphrase`, `--version`), and SHA-pinned `ci.yml` (`60` tests).
-3. **PR 3 (`feat/v0.1-operator-dashboard-and-docker-vps` — MERGED `74c8458`):** Embedded Svelte 5 + Tailwind v4 + Vite 8 Operator Dashboard (5 tabs: Overview, Upstreams, Profiles, Auth & Connectors, Live Audit), `VerifyEmbeddedAdminUi` (`MUARA001`), non-root `deploy/Dockerfile` (`10001:10001`) + `docker-compose.yml` + `docs/DEPLOYMENT.md`, and 4-job SHA-pinned `ci.yml` (`75` tests).
+3. **PR 3 (`feat/v0.1-operator-dashboard-and-docker-vps` — MERGED `74c8458`):** Embedded Svelte 5 + Tailwind v4 + Vite 8 Operator Dashboard (5 tabs), `VerifyEmbeddedAdminUi` (`MUARA001`), non-root `deploy/Dockerfile` (`10001:10001`) + `docker-compose.yml` + `docs/DEPLOYMENT.md`, and 4-job SHA-pinned `ci.yml` (`75` tests).
+4. **PR 4 (`feat/v0.2-db-migration-and-stdio-transport` — MERGED `606a15d`):** `002_v020_dcr_and_stdio.sql` (`PRAGMA user_version = 2`), sequential `DbFirstSchemaInitializer`, `StdioUpstreamPolicy`, `StdioUpstreamClient`, `CompositeUpstreamProxyClient`, `StdioGatewayHost` (`muara --stdio [--profile <slug>]`), and `FakeStdioServer` (`90` tests).
+5. **PR 5 (`feat/v0.2-rfc7591-dcr-and-dashboard-ui`):** Opt-in RFC 7591 `POST /oauth/register` DCR + dedicated `DcrRateLimiter` + atomic `BEGIN IMMEDIATE` quota + strict `ExpiresUtc` enforcement across OAuth & `/mcp`, `GET /admin/api/capabilities`, `AuditLogDto.TransportType`, Dashboard UI updates, SemVer bump `0.2.0` (`96` tests).

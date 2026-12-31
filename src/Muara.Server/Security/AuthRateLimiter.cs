@@ -251,3 +251,36 @@ public sealed class AuthRateLimiter
         public DateTimeOffset LastSeenUtc { get; set; }
     }
 }
+
+/// <summary>
+/// Dedicated per-IP rate limiter for RFC 7591 dynamic client registration (<c>POST /oauth/register</c>).
+/// Independent of <see cref="AuthRateLimiter"/> and intentionally omits <c>Reset</c> so successful
+/// <c>201 Created</c> registrations continue counting toward the per-minute IP bucket.
+/// </summary>
+public sealed class DcrRateLimiter
+{
+    private readonly AuthRateLimiter _inner;
+
+    public DcrRateLimiter(IOptions<MuaraOptions> options, TimeProvider? timeProvider = null)
+        : this(
+            maxRequestsPerWindow: Math.Max(1, options.Value.Auth.DcrRateLimitPerMinute),
+            window: TimeSpan.FromSeconds(ServerConstants.RateLimitWindowSeconds),
+            maxBuckets: ServerConstants.MaxRateLimiterBuckets,
+            timeProvider: timeProvider)
+    {
+    }
+
+    public DcrRateLimiter(
+        int maxRequestsPerWindow,
+        TimeSpan window,
+        int maxBuckets = ServerConstants.MaxRateLimiterBuckets,
+        TimeProvider? timeProvider = null)
+    {
+        _inner = new AuthRateLimiter(maxRequestsPerWindow, window, maxBuckets, timeProvider);
+    }
+
+    public int BucketCount => _inner.BucketCount;
+
+    public bool TryReserveAttempt(string ipKey, out int retryAfterSeconds) =>
+        _inner.TryReserveAttempt(ipKey, out retryAfterSeconds);
+}
