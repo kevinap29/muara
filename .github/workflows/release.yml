@@ -1,0 +1,96 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Validate tag matches Directory.Build.props Version
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          props_version=$(python3 -c '
+          import sys, xml.etree.ElementTree as ET
+          root = ET.parse("Directory.Build.props").getroot()
+          el = root.find(".//Version")
+          if el is None or not el.text or not el.text.strip():
+              sys.exit(1)
+          print(el.text.strip())
+          ')
+          expected_tag="v${props_version}"
+          if [ "${TAG_NAME}" != "${expected_tag}" ]; then
+            echo "Tag '${TAG_NAME}' does not match Directory.Build.props <Version> '${expected_tag}'." >&2
+            exit 1
+          fi
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Build and verify Admin UI
+        run: |
+          npm --prefix frontend ci
+          npm --prefix frontend run check
+          npm --prefix frontend run build
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          global-json-file: global.json
+
+      - name: Restore dependencies
+        run: dotnet restore Muara.slnx
+
+      - name: Build
+        run: dotnet build Muara.slnx -c Release --no-restore
+
+      - name: Test
+        run: dotnet test Muara.slnx -c Release --no-build
+
+      - name: Publish Linux self-contained tarballs
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          mkdir -p dist/publish
+          for rid in linux-x64 linux-arm64; do
+            out_dir="dist/publish/${rid}"
+            dotnet publish src/Muara.Server/Muara.Server.csproj \
+              -c Release \
+              -r "${rid}" \
+              --self-contained true \
+              -p:SkipEmbeddedAdminUiCheck=false \
+              -o "${out_dir}"
+            chmod 0755 "${out_dir}/Muara.Server"
+            tar -czf "dist/muara-${TAG_NAME}-${rid}.tar.gz" -C "${out_dir}" .
+          done
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd dist
+          sha256sum muara-*.tar.gz > SHA256SUMS.txt
+
+      - name: Upload assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          if gh release view "${TAG_NAME}" >/dev/null 2>&1; then
+            gh release upload "${TAG_NAME}" dist/muara-*.tar.gz dist/SHA256SUMS.txt --clobber
+          else
+            gh release create "${TAG_NAME}" dist/muara-*.tar.gz dist/SHA256SUMS.txt --title "Muara ${TAG_NAME}" --generate-notes
+          fi

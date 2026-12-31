@@ -1,5 +1,7 @@
 <script lang="ts">
   import AlertTriangle from '@lucide/svelte/icons/alert-triangle';
+  import Check from '@lucide/svelte/icons/check';
+  import Copy from '@lucide/svelte/icons/copy';
   import Pencil from '@lucide/svelte/icons/pencil';
   import Plus from '@lucide/svelte/icons/plus';
   import RefreshCw from '@lucide/svelte/icons/refresh-cw';
@@ -19,7 +21,9 @@
     TRANSPORT_TYPE_OPTIONS
   } from '../constants';
   import {
+    copyToClipboard,
     extractErrorMessage,
+    formatDateTime,
     formatRelativeTime,
     getHealthBadgeClasses,
     getHealthDotClasses,
@@ -37,6 +41,7 @@
     ToolPrefixMode,
     TransportType,
     UpstreamDto,
+    UpstreamToolsResponseDto,
     UpsertUpstreamRequest
   } from '../types';
   import ConfirmDialog from './ConfirmDialog.svelte';
@@ -116,6 +121,26 @@
   let deleteTarget = $state.raw<UpstreamDto | null>(null);
   let deleting = $state(false);
 
+  let inspectorUpstream = $state.raw<UpstreamDto | null>(null);
+  let inspectorData = $state.raw<UpstreamToolsResponseDto | null>(null);
+  let inspectorLoading = $state(false);
+  let inspectorError = $state<string | null>(null);
+  let inspectorSearch = $state('');
+  let inspectorCopiedName = $state<string | null>(null);
+  let inspectorAbort: AbortController | null = null;
+  let inspectorCopyTimer: number | null = null;
+
+  $effect(() => {
+    return () => {
+      inspectorAbort?.abort();
+      inspectorAbort = null;
+      if (inspectorCopyTimer !== null) {
+        window.clearTimeout(inspectorCopyTimer);
+        inspectorCopyTimer = null;
+      }
+    };
+  });
+
   const modalLifecycle: Attachment<HTMLDialogElement> = (dialog) => {
     if (!dialog.open) {
       dialog.showModal();
@@ -161,6 +186,23 @@
         (item.stdioCommand ?? '').toLowerCase().includes(q)
       );
     });
+  });
+
+  const inspectorHealthState = $derived(
+    inspectorData?.healthState ?? inspectorUpstream?.healthState ?? 'unknown'
+  );
+  const inspectorLastChecked = $derived(
+    inspectorData?.lastCheckedUtc ?? inspectorUpstream?.lastCheckedUtc ?? null
+  );
+  const inspectorTools = $derived(inspectorData?.tools ?? []);
+  const filteredInspectorTools = $derived.by(() => {
+    const q = inspectorSearch.trim().toLowerCase();
+    if (!q) return inspectorTools;
+    return inspectorTools.filter(
+      (tool) =>
+        tool.name.toLowerCase().includes(q) ||
+        (tool.description ?? '').toLowerCase().includes(q)
+    );
   });
 
   const secretRotationWarning = $derived.by(() => {
@@ -502,6 +544,71 @@
       deleting = false;
     }
   }
+
+  function formatSchemaJson(raw: string): string {
+    try {
+      return JSON.stringify(JSON.parse(raw), null, 2);
+    } catch {
+      return raw;
+    }
+  }
+
+  function openToolInspector(item: UpstreamDto): void {
+    inspectorUpstream = item;
+    inspectorData = null;
+    inspectorError = null;
+    inspectorSearch = '';
+    inspectorCopiedName = null;
+    void loadInspectorTools(item);
+  }
+
+  async function loadInspectorTools(item: UpstreamDto): Promise<void> {
+    inspectorAbort?.abort();
+    const controller = new AbortController();
+    inspectorAbort = controller;
+    inspectorLoading = true;
+    inspectorError = null;
+
+    try {
+      const response = await api.getUpstreamTools(item.id || item.slug, controller.signal);
+      if (controller.signal.aborted) return;
+      inspectorData = response;
+    } catch (err) {
+      if (controller.signal.aborted) return;
+      if (err instanceof DOMException && err.name === 'AbortError') return;
+      inspectorError = extractErrorMessage(err);
+    } finally {
+      if (!controller.signal.aborted) {
+        inspectorLoading = false;
+      }
+    }
+  }
+
+  function closeToolInspector(): void {
+    inspectorAbort?.abort();
+    inspectorAbort = null;
+    if (inspectorCopyTimer !== null) {
+      window.clearTimeout(inspectorCopyTimer);
+      inspectorCopyTimer = null;
+    }
+    inspectorUpstream = null;
+    inspectorData = null;
+    inspectorError = null;
+    inspectorSearch = '';
+    inspectorCopiedName = null;
+    inspectorLoading = false;
+  }
+
+  async function copyToolName(name: string): Promise<void> {
+    const ok = await copyToClipboard(name);
+    if (!ok) return;
+    inspectorCopiedName = name;
+    if (inspectorCopyTimer !== null) window.clearTimeout(inspectorCopyTimer);
+    inspectorCopyTimer = window.setTimeout(() => {
+      inspectorCopiedName = null;
+      inspectorCopyTimer = null;
+    }, 1800);
+  }
 </script>
 
 <div class="space-y-5">
@@ -573,7 +680,7 @@
     {:else}
       <div class="muara-scroll overflow-x-auto">
         <table class="w-full min-w-[820px] border-collapse text-left text-sm">
-          <thead class="border-b border-line bg-canvas/60 text-xs font-medium uppercase tracking-wider text-ink-dim">
+          <thead class="border-b border-line bg-canvas/60 text-xs font-medium text-ink-dim">
             <tr>
               <th class="px-4 py-3">Upstream</th>
               <th class="px-4 py-3">Health</th>
@@ -661,13 +768,26 @@
                     {/if}
                   </div>
                 </td>
-                <td class="px-4 py-3.5 text-right font-mono text-xs text-ink tabular-nums">
-                  {item.discoveredToolCount}
+                <td class="px-4 py-3.5 text-right">
+                  <button
+                    type="button"
+                    onclick={() => openToolInspector(item)}
+                    title="Inspect discovered tools"
+                    aria-label={`Inspect ${item.discoveredToolCount} discovered tool${item.discoveredToolCount === 1 ? '' : 's'} for ${item.displayName}`}
+                    class={[
+                      'inline-flex cursor-pointer items-center justify-end rounded px-1.5 py-0.5 font-mono text-xs tabular-nums transition-colors hover:bg-accent/15 hover:text-accent-bright',
+                      item.discoveredToolCount > 0
+                        ? 'text-ink underline decoration-line-strong underline-offset-4 hover:decoration-accent-bright'
+                        : 'text-ink-dim'
+                    ]}
+                  >
+                    {item.discoveredToolCount}
+                  </button>
                 </td>
                 <td class="px-4 py-3.5 font-mono text-xs text-ink-muted tabular-nums">
                   {item.discoveryTimeoutSec}s / {item.callTimeoutSec}s
                 </td>
-                <td class="px-4 py-3.5 text-xs text-ink-dim">
+                <td class="px-4 py-3.5 text-xs text-ink-dim" title={formatDateTime(item.lastCheckedUtc)}>
                   {formatRelativeTime(item.lastCheckedUtc)}
                 </td>
                 <td class="px-4 py-3.5">
@@ -1276,6 +1396,161 @@
         </button>
       </div>
     </form>
+  </dialog>
+{/if}
+
+{#if inspectorUpstream}
+  <dialog
+    {@attach modalLifecycle}
+    oncancel={(e) => {
+      e.preventDefault();
+      closeToolInspector();
+    }}
+    onclick={(e) => {
+      if (e.target === e.currentTarget) closeToolInspector();
+    }}
+    aria-labelledby="tool-inspector-title"
+    class="m-auto w-full max-w-2xl rounded-xl border border-line bg-surface p-0 text-ink shadow-2xl shadow-black/75"
+  >
+    <div class="flex items-start justify-between gap-4 border-b border-line px-6 py-4">
+      <div class="min-w-0">
+        <div class="flex flex-wrap items-center gap-2">
+          <h2 id="tool-inspector-title" class="truncate text-base font-semibold text-ink">
+            {inspectorUpstream.displayName}
+          </h2>
+          <span class="font-mono text-xs text-ink-dim">{inspectorUpstream.slug}</span>
+        </div>
+        <div class="mt-1 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-ink-dim">
+          <span class="inline-flex items-center gap-1.5 text-ink-muted">
+            <span class={['h-1.5 w-1.5 rounded-full', getHealthDotClasses(inspectorHealthState)]}></span>
+            {getHealthLabel(inspectorHealthState)}
+          </span>
+          <span>·</span>
+          <span class="font-mono tabular-nums">
+            {inspectorLoading && inspectorData === null
+              ? `${inspectorUpstream.discoveredToolCount} cached`
+              : `${inspectorTools.length} tool${inspectorTools.length === 1 ? '' : 's'}`}
+          </span>
+          <span>·</span>
+          <span title={formatDateTime(inspectorLastChecked)}>
+            Checked {formatRelativeTime(inspectorLastChecked)}
+          </span>
+        </div>
+      </div>
+      <button
+        type="button"
+        onclick={closeToolInspector}
+        aria-label="Close tool inspector"
+        class="cursor-pointer rounded-lg p-1.5 text-ink-dim hover:bg-surface-elevated hover:text-ink"
+      >
+        <X class="h-4 w-4" />
+      </button>
+    </div>
+
+    {#if !inspectorLoading && !inspectorError && inspectorTools.length > 5}
+      <div class="border-b border-line bg-canvas/40 px-6 py-3">
+        <div class="relative">
+          <Search class="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-ink-dim" />
+          <input
+            type="search"
+            bind:value={inspectorSearch}
+            placeholder="Filter tools by name or description..."
+            aria-label="Filter discovered tools"
+            class="w-full rounded-lg border border-line bg-canvas py-1.5 pl-8 pr-3 text-xs text-ink placeholder:text-ink-dim focus:border-accent focus:outline-none"
+          />
+        </div>
+      </div>
+    {/if}
+
+    <div class="muara-scroll max-h-[65vh] overflow-y-auto px-6 py-2">
+      {#if inspectorLoading}
+        <div class="py-12 text-center text-sm text-ink-dim">Loading discovered tools...</div>
+      {:else if inspectorError}
+        <div
+          role="alert"
+          class="my-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-rose-500/30 bg-rose-500/10 px-4 py-3 text-xs text-rose-200"
+        >
+          <span>{inspectorError}</span>
+          <button
+            type="button"
+            onclick={() => {
+              if (inspectorUpstream) void loadInspectorTools(inspectorUpstream);
+            }}
+            class="cursor-pointer rounded-md border border-rose-500/40 px-2.5 py-1 font-medium text-rose-100 hover:bg-rose-500/20"
+          >
+            Retry
+          </button>
+        </div>
+      {:else if inspectorTools.length === 0}
+        <div class="py-12 text-center">
+          <p class="text-sm text-ink-muted">No tools discovered for this upstream.</p>
+          <p class="mt-1 text-xs text-ink-dim">
+            {#if inspectorHealthState === 'paused'}
+              Upstream is paused. Enable and refresh to discover tools.
+            {:else if inspectorHealthState === 'offline'}
+              Upstream is currently offline. Check connectivity and refresh.
+            {:else}
+              Refresh the upstream connection to update its cached tool snapshot.
+            {/if}
+          </p>
+        </div>
+      {:else if filteredInspectorTools.length === 0}
+        <div class="py-10 text-center text-xs text-ink-dim">
+          No tools match "{inspectorSearch.trim()}".
+        </div>
+      {:else}
+        <ul class="divide-y divide-line">
+          {#each filteredInspectorTools as tool (tool.name)}
+            <li class="space-y-2 py-3.5">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div class="flex min-w-0 items-center gap-2">
+                  <code class="truncate font-mono text-sm font-medium text-ink">{tool.name}</code>
+                  <button
+                    type="button"
+                    onclick={() => copyToolName(tool.name)}
+                    aria-label={`Copy tool name ${tool.name}`}
+                    title="Copy tool name"
+                    class="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-ink-dim hover:bg-surface-elevated hover:text-ink"
+                  >
+                    {#if inspectorCopiedName === tool.name}
+                      <Check class="h-3 w-3 text-emerald-400" />
+                    {:else}
+                      <Copy class="h-3 w-3" />
+                    {/if}
+                  </button>
+                </div>
+
+                {#if tool.readOnlyHint === true}
+                  <span class="inline-flex shrink-0 items-center gap-1.5 font-mono text-[11px] text-emerald-300">
+                    <span class="h-1.5 w-1.5 rounded-full bg-emerald-400"></span>
+                    read-only
+                  </span>
+                {/if}
+              </div>
+
+              {#if tool.description}
+                <p class="text-xs leading-relaxed text-ink-muted">{tool.description}</p>
+              {/if}
+
+              {#if tool.inputSchemaJson || tool.inputSchemaTruncated}
+                <details class="group pt-0.5">
+                  <summary class="cursor-pointer select-none text-xs font-medium text-ink-dim transition-colors hover:text-accent-bright">
+                    Input schema
+                  </summary>
+                  {#if tool.inputSchemaTruncated}
+                    <p class="mt-2 rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200">
+                      Schema preview truncated because it exceeds the inspection size limit.
+                    </p>
+                  {:else if tool.inputSchemaJson}
+                    <pre class="muara-scroll mt-2 max-h-64 overflow-auto rounded-md border border-line bg-canvas p-3 font-mono text-[11px] leading-relaxed text-zinc-200">{formatSchemaJson(tool.inputSchemaJson)}</pre>
+                  {/if}
+                </details>
+              {/if}
+            </li>
+          {/each}
+        </ul>
+      {/if}
+    </div>
   </dialog>
 {/if}
 

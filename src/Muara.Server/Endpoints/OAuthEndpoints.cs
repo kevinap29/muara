@@ -134,6 +134,7 @@ public static class OAuthEndpoints
         IDbContextFactory<MuaraDbContext> dbContextFactory,
         DcrRateLimiter dcrRateLimiter,
         IAuditLogWriter auditLogWriter,
+        AdminEventBroadcaster eventBroadcaster,
         ILoggerFactory loggerFactory,
         IOptions<MuaraOptions> options,
         CancellationToken ct)
@@ -231,6 +232,8 @@ public static class OAuthEndpoints
                 MuaraConstants.ErrorCodes.DcrQuotaExceeded,
                 "Maximum dynamic OAuth client quota reached.");
         }
+
+        eventBroadcaster.Publish("oauth_clients_changed");
 
         await auditLogWriter.WriteAsync(new AuditLogEntry(
             context.TraceIdentifier,

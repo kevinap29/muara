@@ -171,7 +171,6 @@ public sealed class DcrAndCapabilitiesTests
         Assert.Equal(HttpStatusCode.OK, capResp.StatusCode);
         var capRaw = await capResp.Content.ReadAsStringAsync();
         var capJson = JsonDocument.Parse(capRaw).RootElement;
-        Assert.Equal("0.2.0", capJson.GetProperty("version").GetString());
         Assert.Equal(MuaraVersion.Current, capJson.GetProperty("version").GetString());
         Assert.True(capJson.GetProperty("allowStdioUpstreams").GetBoolean());
         Assert.Equal("dotnet", capJson.GetProperty("allowedStdioCommands")[0].GetString());
@@ -309,7 +308,7 @@ public sealed class DcrAndCapabilitiesTests
         var capJson = await capResp.Content.ReadFromJsonAsync<JsonElement>();
         Assert.False(capJson.GetProperty("enableDynamicClientRegistration").GetBoolean());
         Assert.Equal(JsonValueKind.Null, capJson.GetProperty("registrationEndpoint").ValueKind);
-        Assert.Equal("0.2.0", capJson.GetProperty("version").GetString());
+        Assert.Equal(MuaraVersion.Current, capJson.GetProperty("version").GetString());
     }
 
     [Fact]

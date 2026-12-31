@@ -89,13 +89,15 @@
           onclick={() => selectTab(item.id)}
           aria-current={consoleStore.activeTab === item.id ? 'page' : undefined}
           class={[
-            'flex w-full cursor-pointer items-center gap-3 rounded-lg px-3 py-2.5 text-left text-sm font-medium transition-colors',
+            'flex w-full cursor-pointer items-center gap-3 rounded-r-md border-l-2 px-3 py-2 text-left text-sm font-medium transition-colors',
             consoleStore.activeTab === item.id
-              ? 'bg-accent/15 text-accent-bright ring-1 ring-inset ring-accent/30'
-              : 'text-ink-muted hover:bg-surface-elevated hover:text-ink'
+              ? 'border-accent bg-surface-elevated text-ink'
+              : 'border-transparent text-ink-muted hover:bg-surface-elevated/60 hover:text-ink'
           ]}
         >
-          {@render navIcon(item.id)}
+          <span class={[consoleStore.activeTab === item.id ? 'text-accent-bright' : 'text-ink-dim']}>
+            {@render navIcon(item.id)}
+          </span>
           <span class="min-w-0 flex-1 truncate">{item.label}</span>
           {#if item.id === 'upstreams' && consoleStore.overview !== null}
             <span class="rounded bg-canvas px-1.5 py-0.5 font-mono text-[11px] text-ink-muted tabular-nums">

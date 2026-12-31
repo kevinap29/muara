@@ -304,6 +304,25 @@
       endpointTimer = null;
     }, 2000);
   }
+
+  function formatOAuthClientMeta(client: OAuthClientDto): string {
+    const origin = client.isDynamic ? 'dcr' : 'static';
+    const kind = client.hasClientSecret ? 'confidential' : 'pkce';
+    const authMethod =
+      !client.isDynamic &&
+      client.hasClientSecret &&
+      client.tokenEndpointAuthMethod === 'none'
+        ? 'legacy'
+        : client.tokenEndpointAuthMethod || 'none';
+    const parts = [origin, kind, authMethod];
+    if (client.allowedProfileSlug) {
+      parts.push(`profile:${client.allowedProfileSlug}`);
+    }
+    if (client.expiresUtc) {
+      parts.push(`exp ${client.expiresUtc.slice(0, 10)}`);
+    }
+    return parts.join(' · ');
+  }
 </script>
 
 <div class="space-y-6">
@@ -334,7 +353,7 @@
     {:else}
       <div class="muara-scroll overflow-x-auto">
         <table class="w-full min-w-[720px] border-collapse text-left text-xs">
-          <thead class="border-b border-line bg-canvas/60 uppercase tracking-wider text-ink-dim">
+          <thead class="border-b border-line bg-canvas/60 text-xs font-medium text-ink-dim">
             <tr>
               <th class="px-4 py-3">Name</th>
               <th class="px-4 py-3">Prefix</th>
@@ -374,7 +393,9 @@
                     </span>
                   {/if}
                 </td>
-                <td class="px-4 py-3 text-ink-dim">{formatRelativeTime(pat.lastUsedUtc)}</td>
+                <td class="px-4 py-3 text-ink-dim" title={formatDateTime(pat.lastUsedUtc)}>
+                  {formatRelativeTime(pat.lastUsedUtc)}
+                </td>
                 <td class="px-4 py-3 font-mono text-ink-dim">{formatDateTime(pat.expiresUtc)}</td>
                 <td class="px-4 py-3 text-right">
                   {#if !pat.revokedUtc}
@@ -423,20 +444,23 @@
     </div>
 
     <!-- DCR Status Summary -->
-    <div class="border-b border-line bg-canvas/50 px-5 py-3.5">
+    <div class="border-b border-line bg-canvas/60 px-5 py-3.5">
       <div class="flex flex-wrap items-center justify-between gap-2">
-        <div class="flex items-center gap-2">
+        <div class="flex flex-wrap items-center gap-2.5">
           <span class="text-xs font-medium text-ink">Dynamic Client Registration (RFC 7591)</span>
           {#if consoleStore.capabilities?.enableDynamicClientRegistration}
-            <span class="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[11px] font-medium text-emerald-300">
+            <span class="inline-flex items-center gap-1.5 font-mono text-[11px] text-emerald-300">
+              <span class="h-1.5 w-1.5 rounded-full bg-emerald-400"></span>
               Enabled
             </span>
           {:else if consoleStore.capabilities}
-            <span class="rounded-full border border-zinc-700 bg-zinc-800 px-2 py-0.5 text-[11px] font-medium text-zinc-400">
+            <span class="inline-flex items-center gap-1.5 font-mono text-[11px] text-ink-muted">
+              <span class="h-1.5 w-1.5 rounded-full bg-zinc-500"></span>
               Disabled
             </span>
           {:else}
-            <span class="rounded-full border border-line bg-surface px-2 py-0.5 text-[11px] text-ink-dim">
+            <span class="inline-flex items-center gap-1.5 font-mono text-[11px] text-ink-dim">
+              <span class="h-1.5 w-1.5 rounded-full bg-zinc-600"></span>
               Unavailable
             </span>
           {/if}
@@ -486,76 +510,44 @@
     {:else}
       <div class="divide-y divide-line">
         {#each consoleStore.oauthClients as client (client.clientId)}
-          <div class="flex flex-col gap-3 px-5 py-4 lg:flex-row lg:items-center lg:justify-between">
-            <div class="min-w-0 flex-1 space-y-1.5">
-              <div class="flex flex-wrap items-center gap-2">
+          <div class="flex flex-col gap-3 px-5 py-3.5 lg:flex-row lg:items-center lg:justify-between">
+            <div class="min-w-0 flex-1 space-y-1">
+              <div class="flex flex-wrap items-center gap-x-2.5 gap-y-1">
                 <span class="text-sm font-semibold text-ink">{client.clientName}</span>
                 {#if client.revokedUtc}
-                  <span class="rounded-full border border-zinc-700 bg-zinc-800 px-2 py-0.5 text-[11px] text-zinc-400">
+                  <span class="inline-flex items-center gap-1.5 text-[11px] font-medium text-zinc-400">
+                    <span class="h-1.5 w-1.5 rounded-full bg-zinc-500"></span>
                     Revoked
                   </span>
                 {:else if isPatExpired(client.expiresUtc ?? null)}
-                  <span class="rounded-full border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[11px] text-amber-300">
+                  <span class="inline-flex items-center gap-1.5 text-[11px] font-medium text-amber-300">
+                    <span class="h-1.5 w-1.5 rounded-full bg-amber-400"></span>
                     Expired
                   </span>
                 {:else}
-                  <span class="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[11px] text-emerald-300">
+                  <span class="inline-flex items-center gap-1.5 text-[11px] font-medium text-emerald-300">
+                    <span class="h-1.5 w-1.5 rounded-full bg-emerald-400"></span>
                     Active
                   </span>
                 {/if}
                 <span
-                  class={[
-                    'rounded-full border px-2 py-0.5 text-[11px] font-medium',
-                    client.isDynamic
-                      ? 'border-violet-500/30 bg-violet-500/10 text-violet-300'
-                      : 'border-line bg-canvas text-ink-muted'
-                  ]}
+                  class="font-mono text-[11px] text-ink-dim"
+                  title={client.expiresUtc ? `Expires ${formatDateTime(client.expiresUtc)}` : undefined}
                 >
-                  {client.isDynamic ? 'DCR' : 'Static'}
+                  {formatOAuthClientMeta(client)}
                 </span>
-                <span
-                  class={[
-                    'rounded-full border px-2 py-0.5 text-[11px]',
-                    client.hasClientSecret
-                      ? 'border-sky-500/30 bg-sky-500/10 text-sky-300'
-                      : 'border-line bg-canvas text-ink-muted'
-                  ]}
-                >
-                  {client.hasClientSecret ? 'Confidential' : 'Public PKCE'}
-                </span>
-                <span class="rounded border border-line bg-canvas px-1.5 py-0.5 font-mono text-[11px] text-ink-muted">
-                  {!client.isDynamic &&
-                  client.hasClientSecret &&
-                  client.tokenEndpointAuthMethod === 'none'
-                    ? 'legacy'
-                    : client.tokenEndpointAuthMethod || 'none'}
-                </span>
-                {#if client.allowedProfileSlug}
-                  <span class="rounded border border-line bg-canvas px-1.5 py-0.5 font-mono text-[11px] text-accent-bright">
-                    profile: {client.allowedProfileSlug}
-                  </span>
-                {/if}
               </div>
 
-              <div class="flex flex-wrap items-center gap-x-4 gap-y-1">
-                <p class="font-mono text-xs text-ink-muted">{client.clientId}</p>
-                {#if client.expiresUtc}
-                  <p class="font-mono text-[11px] text-ink-dim">
-                    Expires: {formatDateTime(client.expiresUtc)}
-                  </p>
-                {/if}
-              </div>
+              <p class="font-mono text-xs text-ink-muted">{client.clientId}</p>
 
               {#if client.redirectUris.length === 0}
                 <p class="text-xs text-amber-300">
                   No redirect URIs registered (fail-closed until configured).
                 </p>
               {:else}
-                <div class="flex flex-wrap gap-1.5 pt-0.5">
+                <div class="flex flex-wrap gap-x-3 gap-y-0.5 font-mono text-[11px] text-ink-dim">
                   {#each client.redirectUris as uri (uri)}
-                    <span class="rounded border border-line bg-canvas px-2 py-0.5 font-mono text-[11px] text-ink-dim">
-                      {uri}
-                    </span>
+                    <span class="truncate">{uri}</span>
                   {/each}
                 </div>
               {/if}

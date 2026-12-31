@@ -9,6 +9,7 @@
   import type { Attachment } from 'svelte/attachments';
   import { api } from '../api';
   import { copyToClipboard, extractErrorMessage, isReservedSlug, isValidSlug } from '../helpers/format';
+  import { buildEndpointUrl } from '../helpers/snippets';
   import { consoleStore } from '../state/console.svelte';
   import type { ProfileDto } from '../types';
   import ConfirmDialog from './ConfirmDialog.svelte';
@@ -83,8 +84,23 @@
     }
   }
 
+  const profileEntries = $derived(
+    consoleStore.profiles.map((profile) => ({
+      profile,
+      fullUrl: getFullEndpointUrl(profile)
+    }))
+  );
+
+  function getFullEndpointUrl(profile: ProfileDto): string {
+    return buildEndpointUrl(
+      consoleStore.overview?.publicBaseUrl,
+      consoleStore.overview?.publicPort ?? 8200,
+      profile.endpointPath
+    );
+  }
+
   async function copyEndpoint(profile: ProfileDto): Promise<void> {
-    const ok = await copyToClipboard(profile.endpointPath);
+    const ok = await copyToClipboard(getFullEndpointUrl(profile));
     if (!ok) return;
     copiedPathId = profile.id;
     if (copiedTimer !== null) window.clearTimeout(copiedTimer);
@@ -184,41 +200,42 @@
     </div>
   {:else}
     <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
-      {#each consoleStore.profiles as profile (profile.id)}
-        <article class="flex flex-col rounded-xl border border-line bg-surface p-5">
+      {#each profileEntries as { profile, fullUrl } (profile.id)}
+        <article class="flex flex-col rounded-lg border border-line bg-surface p-4">
           <div class="flex items-start justify-between gap-3">
             <div class="min-w-0">
               <div class="flex flex-wrap items-center gap-2">
                 <Layers class="h-4 w-4 shrink-0 text-accent-bright" />
-                <h2 class="truncate text-base font-semibold text-ink">{profile.displayName}</h2>
+                <h2 class="truncate text-sm font-semibold text-ink">{profile.displayName}</h2>
                 {#if profile.isDefault}
-                  <span class="rounded-full border border-accent/30 bg-accent/10 px-2 py-0.5 text-[11px] font-medium text-accent-bright">
-                    Default
-                  </span>
+                  <span class="font-mono text-[11px] font-medium text-accent-bright">default</span>
                 {/if}
               </div>
-              <p class="mt-1 font-mono text-xs text-ink-dim">{profile.slug}</p>
+              <p class="mt-0.5 font-mono text-xs text-ink-dim">{profile.slug}</p>
             </div>
-            <div class="text-right">
-              <p class="font-mono text-lg font-semibold text-ink tabular-nums">
+            <div class="shrink-0 text-right">
+              <p class="font-mono text-base font-semibold text-ink tabular-nums">
                 {profile.activeToolCount}
               </p>
-              <p class="text-[11px] text-ink-dim">active tools</p>
+              <p class="text-[11px] text-ink-dim">tools</p>
             </div>
           </div>
 
           {#if profile.description}
-            <p class="mt-3 text-xs leading-relaxed text-ink-muted">{profile.description}</p>
+            <p class="mt-2.5 text-xs leading-relaxed text-ink-muted">{profile.description}</p>
           {/if}
 
-          <div class="mt-4 flex items-center gap-2 rounded-lg border border-line bg-canvas px-3 py-2">
-            <code class="min-w-0 flex-1 truncate font-mono text-xs text-accent-bright">
-              {profile.endpointPath}
+          <div class="mt-3 flex items-center gap-2 rounded-md border border-line bg-canvas px-3 py-1.5">
+            <code
+              class="min-w-0 flex-1 truncate font-mono text-xs text-accent-bright"
+              title={fullUrl}
+            >
+              {fullUrl}
             </code>
             <button
               type="button"
               onclick={() => copyEndpoint(profile)}
-              aria-label={`Copy endpoint path for ${profile.slug}`}
+              aria-label={`Copy endpoint URL for ${profile.slug}`}
               class="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium text-ink-muted hover:bg-surface-elevated hover:text-ink"
             >
               {#if copiedPathId === profile.id}
@@ -231,16 +248,16 @@
             </button>
           </div>
 
-          <div class="mt-4 flex-1">
-            <span class="text-[11px] font-medium uppercase tracking-wider text-ink-dim">
-              Attached upstreams ({profile.upstreamSlugs.length})
-            </span>
+          <div class="mt-3 flex-1">
             {#if profile.upstreamSlugs.length === 0}
-              <p class="mt-1.5 text-xs text-ink-dim">No upstreams attached.</p>
+              <p class="text-xs text-ink-dim">Upstreams: none attached</p>
             {:else}
-              <div class="mt-2 flex flex-wrap gap-1.5">
+              <div class="flex flex-wrap items-center gap-1.5">
+                <span class="mr-0.5 text-xs font-medium text-ink-dim">
+                  Upstreams ({profile.upstreamSlugs.length}):
+                </span>
                 {#each profile.upstreamSlugs as upSlug (upSlug)}
-                  <span class="rounded-md border border-line bg-canvas px-2 py-0.5 font-mono text-[11px] text-ink-muted">
+                  <span class="rounded border border-line bg-canvas px-1.5 py-0.5 font-mono text-[11px] text-ink-muted">
                     {upSlug}
                   </span>
                 {/each}
@@ -248,7 +265,7 @@
             {/if}
           </div>
 
-          <div class="mt-5 flex items-center justify-end gap-2 border-t border-line pt-3.5">
+          <div class="mt-4 flex items-center justify-end gap-2 border-t border-line pt-3">
             <button
               type="button"
               onclick={() => openEditModal(profile)}

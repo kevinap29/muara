@@ -134,5 +134,6 @@ public interface IToolCatalogAggregator
         IReadOnlyDictionary<string, JsonElement>? arguments,
         CancellationToken ct = default);
     int GetDiscoveredToolCount(string upstreamSlug);
+    IReadOnlyList<Tool> GetUpstreamToolsSnapshot(string upstreamSlug);
     void EvictUpstream(string upstreamSlug);
 }

@@ -16,6 +16,7 @@ import type {
   RotateOAuthClientSecretResult,
   UpstreamDto,
   UpstreamRefreshResult,
+  UpstreamToolsResponseDto,
   UpsertProfileRequest,
   UpsertUpstreamRequest
 } from './types';
@@ -155,6 +156,12 @@ export const api = {
     request<CapabilitiesDto>('/admin/api/capabilities', { signal }),
 
   listUpstreams: (signal?: AbortSignal) => request<UpstreamDto[]>('/admin/api/upstreams', { signal }),
+
+  getUpstreamTools: (idOrSlug: string, signal?: AbortSignal) =>
+    request<UpstreamToolsResponseDto>(
+      `/admin/api/upstreams/${encodeURIComponent(idOrSlug)}/tools`,
+      { signal }
+    ),
 
   createUpstream: (body: UpsertUpstreamRequest) =>
     request<UpstreamDto>('/admin/api/upstreams', { method: 'POST', body }),

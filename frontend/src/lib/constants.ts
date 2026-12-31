@@ -19,6 +19,7 @@ export const MAX_AUDIT_ITEMS = 200;
 export const SSE_ENDPOINT = '/admin/api/events';
 export const SSE_BACKOFF_MS = [2000, 5000, 15000, 30000] as const;
 export const SSE_REFRESH_DEBOUNCE_MS = 350;
+export const SSE_OAUTH_CLIENTS_REFRESH_DEBOUNCE_MS = 500;
 
 export const TRANSPORT_TYPE_OPTIONS: ReadonlyArray<{
   value: TransportType;
