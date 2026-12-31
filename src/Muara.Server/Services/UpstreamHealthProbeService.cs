@@ -166,6 +166,26 @@ public sealed class UpstreamHealthProbeService(
                     .ExecuteDeleteAsync(ct)
                     .ConfigureAwait(false);
             }
+
+            var expiredDynamicClientIds = (await db.OAuthClients
+                    .AsNoTracking()
+                    .Where(c => c.IsDynamic && c.ExpiresUtc != null)
+                    .OrderBy(c => c.ExpiresUtc)
+                    .Take(PruneBatchSize)
+                    .Select(c => new { c.ClientId, c.ExpiresUtc })
+                    .ToListAsync(ct)
+                    .ConfigureAwait(false))
+                .Where(c => c.ExpiresUtc is not null && IsOlderThan(c.ExpiresUtc, nowUtc))
+                .Select(c => c.ClientId)
+                .ToList();
+
+            if (expiredDynamicClientIds.Count > 0)
+            {
+                await db.OAuthClients
+                    .Where(c => c.IsDynamic && expiredDynamicClientIds.Contains(c.ClientId))
+                    .ExecuteDeleteAsync(ct)
+                    .ConfigureAwait(false);
+            }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {

@@ -1,4 +1,4 @@
-import type { AuditDecision, AuthType, ToolPrefixMode } from './types';
+import type { AuditDecision, AuthType, ToolPrefixMode, TransportType } from './types';
 
 export const PRODUCT_NAME = 'Muara';
 export const CSRF_HEADER_NAME = 'X-Muara-CSRF';
@@ -19,6 +19,23 @@ export const MAX_AUDIT_ITEMS = 200;
 export const SSE_ENDPOINT = '/admin/api/events';
 export const SSE_BACKOFF_MS = [2000, 5000, 15000, 30000] as const;
 export const SSE_REFRESH_DEBOUNCE_MS = 350;
+
+export const TRANSPORT_TYPE_OPTIONS: ReadonlyArray<{
+  value: TransportType;
+  label: string;
+  description: string;
+}> = [
+  {
+    value: 'streamable_http',
+    label: 'Streamable HTTP',
+    description: 'Remote HTTP/HTTPS endpoint'
+  },
+  {
+    value: 'stdio',
+    label: 'stdio',
+    description: 'Isolated local subprocess'
+  }
+];
 
 export const AUTH_TYPE_OPTIONS: ReadonlyArray<{ value: AuthType; label: string }> = [
   { value: 'none', label: 'None' },

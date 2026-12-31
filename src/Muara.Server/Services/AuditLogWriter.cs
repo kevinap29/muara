@@ -83,7 +83,8 @@ public sealed class AuditLogWriter(
             entity.Decision,
             entity.ErrorCode,
             entity.DurationMs,
-            entity.Summary);
+            entity.Summary,
+            entity.TransportType);
 
         eventBroadcaster.Publish("audit_entry", dto);
     }

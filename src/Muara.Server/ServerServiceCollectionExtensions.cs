@@ -18,6 +18,7 @@ public static class ServerServiceCollectionExtensions
         services.AddHttpContextAccessor();
         services.AddSingleton<BoundPortsState>();
         services.AddSingleton<AuthRateLimiter>();
+        services.AddSingleton<DcrRateLimiter>();
         services.AddSingleton<AdminEventBroadcaster>();
         services.AddSingleton<IAuditLogWriter, AuditLogWriter>();
         services.AddSingleton<McpSessionRegistry>();

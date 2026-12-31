@@ -18,7 +18,8 @@ public sealed record AuditLogDto(
     string Decision,
     string? ErrorCode,
     long DurationMs,
-    string Summary);
+    string Summary,
+    string? TransportType = null);
 
 public sealed record GetAuditLogsQuery(
     int Limit = 50,
@@ -145,6 +146,7 @@ public sealed class GetAuditLogsHandler(
             entity.Decision,
             entity.ErrorCode,
             entity.DurationMs,
-            entity.Summary);
+            entity.Summary,
+            entity.TransportType);
     }
 }

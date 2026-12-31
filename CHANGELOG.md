@@ -7,11 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Planned (`v0.2.0`)
-- RFC 7591 Dynamic Client Registration (`POST /oauth/register`, opt-in fail-closed with quotas, TTL, and RFC 8414 advertisement).
-- `muara --stdio [--profile <slug>]` local gateway mode.
-- Isolated `stdio` upstreams (`AllowStdioUpstreams` kill-switch, executable allowlist, `InheritEnvironmentVariables = false`, redacted stderr ring buffer).
-- Operator Dashboard controls for `stdio` transport and dynamic OAuth clients.
+## [0.2.0] - 2026-12-31
+
+### Added
+- **DB-First Migration `v2`, Isolated `stdio` Upstreams & `muara --stdio` CLI (`#13` — `606a15d`):**
+  - `db/migrations/002_v020_dcr_and_stdio.sql` (`PRAGMA user_version = 2`): 13 additive columns across `upstreams`, `oauth_clients`, and `audit_logs` plus `ix_oauth_clients_dynamic_exp` (zero table rebuild). Sequential `PRAGMA user_version` runner in `DbFirstSchemaInitializer`.
+  - `StdioUpstreamPolicy` (fail-closed `AllowStdioUpstreams = false`, expanded shell/LOLBin denylist peeling NTFS ADS/trailing dots/double extensions, bare ext `.exe`/`.com` only, `PATH` & `workingDir` symlink containment, env hijack denylist incl. `PYTHONPATH`, plain-vs-secret key overlap rejection), `AesGcmSecretVault.BuildUpstreamEnvSecretAad`, and symmetric secret-change guards in `UpstreamSlices`.
+  - `StdioStderrRingBuffer` (`64` lines / `256` B UTF-8-safe, redacted), `StdioUpstreamClient` (`InheritEnvironmentVariables = false`, `GetDefaultEnvironmentVariables()`, `JsonException` eviction, race-free dispose), and `CompositeUpstreamProxyClient`.
+  - `StdioGatewayHost` (`muara --stdio [--profile <slug>]`, zero Kestrel ports, no `OwnerPassphraseHash` required, `LogToStandardErrorThreshold = Trace`, least-privilege profile warm-up, `ToolListChangedNotification`, `actor_type = 'stdio_local'`), `McpToolAuditHelper`, and `AuditLogWriter.TransportType`.
+  - `tests/Muara.Tests.FakeStdioServer` (zero-NuGet `net10.0` exe added to `Muara.slnx` and copied in `deploy/Dockerfile`).
+- **RFC 7591 Dynamic Client Registration & Dashboard UI:**
+  - `POST /oauth/register` on `:8200` (fail-closed `EnableDynamicClientRegistration = false` -> `403 DCR_DISABLED`, dedicated `DcrRateLimiter` counting `201` successes -> `429 DCR_QUOTA_EXCEEDED`, atomic SQLite `BEGIN IMMEDIATE` cap check, salted SHA-256 `client_ip_hash`, strict redirect URI/method/grant/scope validation, conditional `registration_endpoint` in RFC 8414 metadata).
+  - Strict `ExpiresUtc` enforcement across `/oauth/authorize`, `/oauth/token`, `/oauth/revoke`, and `/mcp` Bearer auth; dynamic client auth-method enforcement with `v0.1.0` static confidential compatibility; hourly expired dynamic client pruning; unauthenticated `DCR_DISABLED`/rate-limit hits logged at Debug (no SQLite audit flood).
+  - `GET /admin/api/capabilities` and `AuditLogDto.TransportType` (DB + SSE `audit_entry`).
+  - Operator Dashboard updates: `UpstreamsTab` (`bind:group` transport selector, keyed `{#each}` `Args`/`Env`/`Secret Env` editors, write-only secret hygiene, capabilities-unavailable notice), `AuthConnectorsTab` (DCR status card, `DCR`/`Static`/`legacy` badges, `Rotate Secret` preserved for migrated `v0.1.0` confidential clients, `--stdio` snippet builder), and `LiveAuditTab` (`HTTP`/`stdio` badge).
+  - Startup bounds validation for `MaxDynamicOAuthClients`, `DynamicClientTtlDays`, and `DcrRateLimitPerMinute` in `MuaraHostBuilder`.
+  - `96/96` passing xUnit tests (`ModelContextProtocol.AspNetCore` pinned at `1.4.2`).
+
+### Changed
+- Bumped SemVer from `0.1.0` to `0.2.0` across `Directory.Build.props`, `MuaraVersion.cs`, `frontend/package*.json`, `deploy/docker-compose.yml`, `deploy/.env.example`, and `.github/ISSUE_TEMPLATE/bug_report.yml`.
+- Updated `actions/checkout` (`v7.0.1`) and `actions/setup-dotnet` (`v6.1.0`) SHA pins (`#9`), and scoped `.github/dependabot.yml` to minor/patch groups while ignoring pinned major baselines (`#12`).
+
+### Security
+- Added `PYTHONPATH` to `StdioUpstreamPolicy.BlockedEnvVarNames`.
 
 ## [0.1.0] - 2026-12-30
 

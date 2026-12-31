@@ -6,7 +6,9 @@
     formatDateTime,
     formatDurationMs,
     formatRelativeTime,
-    getDecisionBadgeClasses
+    getDecisionBadgeClasses,
+    getTransportBadgeClasses,
+    getTransportLabel
   } from '../helpers/format';
   import { consoleStore } from '../state/console.svelte';
   import SearchableSelect, { type SelectOption } from './SearchableSelect.svelte';
@@ -182,8 +184,20 @@
                 <td class="px-4 py-3 font-mono text-ink-muted">{entry.actorType}</td>
                 <td class="px-4 py-3 font-mono text-ink-muted">{entry.profileSlug ?? '—'}</td>
                 <td class="px-4 py-3 font-mono text-ink-muted">
-                  <div class="flex flex-col">
-                    <span>{entry.upstreamSlug ?? '—'}</span>
+                  <div class="flex flex-col gap-0.5">
+                    <div class="flex items-center gap-1.5">
+                      <span>{entry.upstreamSlug ?? '—'}</span>
+                      {#if entry.transportType}
+                        <span
+                          class={[
+                            'inline-flex items-center rounded border px-1.5 py-0.5 font-mono text-[10px] leading-none',
+                            getTransportBadgeClasses(entry.transportType)
+                          ]}
+                        >
+                          {getTransportLabel(entry.transportType)}
+                        </span>
+                      {/if}
+                    </div>
                     {#if entry.toolName}
                       <span class="max-w-[200px] truncate text-[11px] text-accent-bright" title={entry.toolName}>
                         {entry.toolName}

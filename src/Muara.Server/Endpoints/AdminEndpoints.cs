@@ -39,6 +39,7 @@ public static class AdminEndpoints
         api.MapGet("/auth/session", HandleGetSessionAsync);
 
         api.MapGet("/overview", HandleGetOverviewAsync);
+        api.MapGet("/capabilities", HandleGetCapabilities);
 
         api.MapGet("/upstreams", HandleGetUpstreamsAsync);
         api.MapPost("/upstreams", HandleCreateUpstreamAsync);
@@ -246,10 +247,14 @@ public static class AdminEndpoints
             exp is null ||
             (DateTimeOffset.TryParse(exp, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var dto) && dto > now));
 
-        var activeOAuthClientsCount = await db.OAuthClients
+        var oauthClientRows = await db.OAuthClients
             .AsNoTracking()
-            .CountAsync(c => c.RevokedUtc == null, ct)
+            .Where(c => c.RevokedUtc == null)
+            .Select(c => new { c.IsDynamic, c.ExpiresUtc })
+            .ToListAsync(ct)
             .ConfigureAwait(false);
+        var activeOAuthClientsCount = oauthClientRows.Count(c =>
+            !c.IsDynamic || !OAuthEndpoints.IsExpiredUtc(c.ExpiresUtc, now));
 
         var opts = options.Value;
         var uptimeSeconds = (long)Math.Max(0, (now - ProcessStartUtc).TotalSeconds);
@@ -271,6 +276,27 @@ public static class AdminEndpoints
             activeOAuthClientsCount,
             totalTools,
             allowPrivateNetworkUpstreams = opts.Security.AllowPrivateNetworkUpstreams
+        });
+    }
+
+    private static IResult HandleGetCapabilities(
+        IOptions<MuaraOptions> options,
+        BoundPortsState boundPorts)
+    {
+        var opts = options.Value;
+        var enableDcr = opts.Auth.EnableDynamicClientRegistration;
+        var publicBaseUrl = OAuthEndpoints.ResolvePublicBaseUrl(opts, boundPorts);
+
+        return Results.Ok(new
+        {
+            version = MuaraVersion.Current,
+            allowStdioUpstreams = opts.Security.AllowStdioUpstreams,
+            allowedStdioCommands = opts.Security.AllowedStdioCommands,
+            enableDynamicClientRegistration = enableDcr,
+            maxDynamicOAuthClients = opts.Auth.MaxDynamicOAuthClients,
+            dynamicClientTtlDays = opts.Auth.DynamicClientTtlDays,
+            dcrRateLimitPerMinute = opts.Auth.DcrRateLimitPerMinute,
+            registrationEndpoint = enableDcr ? $"{publicBaseUrl}/oauth/register" : null
         });
     }
 

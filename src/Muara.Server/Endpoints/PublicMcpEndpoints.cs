@@ -128,12 +128,14 @@ public static class PublicMcpEndpoints
                     return;
                 }
 
-                var clientActive = await db.OAuthClients
+                var clientMeta = await db.OAuthClients
                     .AsNoTracking()
-                    .AnyAsync(c => c.ClientId == accessToken.ClientId && c.RevokedUtc == null, context.RequestAborted)
+                    .Where(c => c.ClientId == accessToken.ClientId && c.RevokedUtc == null)
+                    .Select(c => new { c.ExpiresUtc })
+                    .FirstOrDefaultAsync(context.RequestAborted)
                     .ConfigureAwait(false);
 
-                if (!clientActive)
+                if (clientMeta is null || OAuthEndpoints.IsExpiredUtc(clientMeta.ExpiresUtc, now))
                 {
                     await WriteUnauthorizedAsync(context, resourceMetadataUrl).ConfigureAwait(false);
                     return;

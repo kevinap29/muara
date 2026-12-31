@@ -52,6 +52,8 @@
   let snippetFormat = $state<ClientSnippetFormat>('standard');
   let snippetCopied = $state(false);
   let snippetTimer: number | null = null;
+  let endpointCopied = $state(false);
+  let endpointTimer: number | null = null;
 
   const modalLifecycle: Attachment<HTMLDialogElement> = (dialog) => {
     if (!dialog.open) {
@@ -69,6 +71,10 @@
       if (snippetTimer !== null) {
         window.clearTimeout(snippetTimer);
         snippetTimer = null;
+      }
+      if (endpointTimer !== null) {
+        window.clearTimeout(endpointTimer);
+        endpointTimer = null;
       }
     };
   });
@@ -102,7 +108,8 @@
       selectedSnippetProfile && !selectedSnippetProfile.isDefault
         ? `muara-${selectedSnippetProfile.slug}`
         : 'muara',
-      snippetUrl
+      snippetUrl,
+      selectedSnippetProfile?.slug ?? DEFAULT_PROFILE_SLUG
     )
   );
 
@@ -284,6 +291,19 @@
       snippetTimer = null;
     }, 2000);
   }
+
+  async function copyRegistrationEndpoint(): Promise<void> {
+    const endpoint = consoleStore.capabilities?.registrationEndpoint;
+    if (!endpoint) return;
+    const ok = await copyToClipboard(endpoint);
+    if (!ok) return;
+    endpointCopied = true;
+    if (endpointTimer !== null) window.clearTimeout(endpointTimer);
+    endpointTimer = window.setTimeout(() => {
+      endpointCopied = false;
+      endpointTimer = null;
+    }, 2000);
+  }
 </script>
 
 <div class="space-y-6">
@@ -380,15 +400,15 @@
     {/if}
   </section>
 
-  <!-- Section 2: Static OAuth Clients -->
+  <!-- Section 2: OAuth Clients & Dynamic Client Registration -->
   <section class="overflow-hidden rounded-xl border border-line bg-surface">
     <div class="flex flex-wrap items-center justify-between gap-3 border-b border-line px-5 py-4">
       <div class="flex items-center gap-2.5">
         <Shield class="h-4 w-4 text-accent-bright" />
         <div>
-          <h2 class="text-sm font-semibold text-ink">Static OAuth Clients</h2>
+          <h2 class="text-sm font-semibold text-ink">OAuth Clients</h2>
           <p class="text-xs text-ink-dim">
-            Public PKCE S256 and confidential OAuth 2.1 clients with exact redirect URI allowlists.
+            Static and RFC 7591 dynamic OAuth 2.1 clients with PKCE S256 and exact redirect URI allowlists.
           </p>
         </div>
       </div>
@@ -402,8 +422,67 @@
       </button>
     </div>
 
+    <!-- DCR Status Summary -->
+    <div class="border-b border-line bg-canvas/50 px-5 py-3.5">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="flex items-center gap-2">
+          <span class="text-xs font-medium text-ink">Dynamic Client Registration (RFC 7591)</span>
+          {#if consoleStore.capabilities?.enableDynamicClientRegistration}
+            <span class="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[11px] font-medium text-emerald-300">
+              Enabled
+            </span>
+          {:else if consoleStore.capabilities}
+            <span class="rounded-full border border-zinc-700 bg-zinc-800 px-2 py-0.5 text-[11px] font-medium text-zinc-400">
+              Disabled
+            </span>
+          {:else}
+            <span class="rounded-full border border-line bg-surface px-2 py-0.5 text-[11px] text-ink-dim">
+              Unavailable
+            </span>
+          {/if}
+        </div>
+
+        {#if consoleStore.capabilities}
+          <div class="flex flex-wrap items-center gap-3 font-mono text-[11px] text-ink-muted tabular-nums">
+            <span>Max Clients: <strong class="text-ink">{consoleStore.capabilities.maxDynamicOAuthClients}</strong></span>
+            <span>TTL Days: <strong class="text-ink">{consoleStore.capabilities.dynamicClientTtlDays}</strong></span>
+            <span>Rate Limit: <strong class="text-ink">{consoleStore.capabilities.dcrRateLimitPerMinute}/min</strong></span>
+          </div>
+        {/if}
+      </div>
+
+      {#if consoleStore.capabilities?.enableDynamicClientRegistration && consoleStore.capabilities.registrationEndpoint}
+        <div class="mt-2.5 flex flex-wrap items-center gap-2">
+          <span class="text-[11px] text-ink-dim">Registration endpoint:</span>
+          <code class="rounded border border-line bg-canvas px-2 py-0.5 font-mono text-[11px] text-accent-bright">
+            {consoleStore.capabilities.registrationEndpoint}
+          </code>
+          <button
+            type="button"
+            onclick={copyRegistrationEndpoint}
+            aria-label="Copy DCR registration endpoint"
+            class="inline-flex cursor-pointer items-center gap-1 rounded border border-line bg-surface px-2 py-0.5 text-[11px] font-medium text-ink-muted hover:border-accent/50 hover:text-accent-bright"
+          >
+            {#if endpointCopied}
+              <Check class="h-3 w-3 text-emerald-400" />
+              Copied
+            {:else}
+              <Copy class="h-3 w-3" />
+              Copy
+            {/if}
+          </button>
+        </div>
+      {:else if consoleStore.capabilities && !consoleStore.capabilities.enableDynamicClientRegistration}
+        <p class="mt-1.5 text-[11px] text-ink-dim">
+          Fail-closed by default. Set
+          <code class="font-mono text-ink-muted">Muara__Auth__EnableDynamicClientRegistration=true</code>
+          to enable <code class="font-mono text-ink-muted">POST /oauth/register</code>.
+        </p>
+      {/if}
+    </div>
+
     {#if consoleStore.oauthClients.length === 0}
-      <div class="px-5 py-10 text-center text-sm text-ink-dim">No static OAuth clients registered.</div>
+      <div class="px-5 py-10 text-center text-sm text-ink-dim">No OAuth clients registered.</div>
     {:else}
       <div class="divide-y divide-line">
         {#each consoleStore.oauthClients as client (client.clientId)}
@@ -415,11 +494,25 @@
                   <span class="rounded-full border border-zinc-700 bg-zinc-800 px-2 py-0.5 text-[11px] text-zinc-400">
                     Revoked
                   </span>
+                {:else if isPatExpired(client.expiresUtc ?? null)}
+                  <span class="rounded-full border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[11px] text-amber-300">
+                    Expired
+                  </span>
                 {:else}
                   <span class="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[11px] text-emerald-300">
                     Active
                   </span>
                 {/if}
+                <span
+                  class={[
+                    'rounded-full border px-2 py-0.5 text-[11px] font-medium',
+                    client.isDynamic
+                      ? 'border-violet-500/30 bg-violet-500/10 text-violet-300'
+                      : 'border-line bg-canvas text-ink-muted'
+                  ]}
+                >
+                  {client.isDynamic ? 'DCR' : 'Static'}
+                </span>
                 <span
                   class={[
                     'rounded-full border px-2 py-0.5 text-[11px]',
@@ -430,6 +523,13 @@
                 >
                   {client.hasClientSecret ? 'Confidential' : 'Public PKCE'}
                 </span>
+                <span class="rounded border border-line bg-canvas px-1.5 py-0.5 font-mono text-[11px] text-ink-muted">
+                  {!client.isDynamic &&
+                  client.hasClientSecret &&
+                  client.tokenEndpointAuthMethod === 'none'
+                    ? 'legacy'
+                    : client.tokenEndpointAuthMethod || 'none'}
+                </span>
                 {#if client.allowedProfileSlug}
                   <span class="rounded border border-line bg-canvas px-1.5 py-0.5 font-mono text-[11px] text-accent-bright">
                     profile: {client.allowedProfileSlug}
@@ -437,7 +537,14 @@
                 {/if}
               </div>
 
-              <p class="font-mono text-xs text-ink-muted">{client.clientId}</p>
+              <div class="flex flex-wrap items-center gap-x-4 gap-y-1">
+                <p class="font-mono text-xs text-ink-muted">{client.clientId}</p>
+                {#if client.expiresUtc}
+                  <p class="font-mono text-[11px] text-ink-dim">
+                    Expires: {formatDateTime(client.expiresUtc)}
+                  </p>
+                {/if}
+              </div>
 
               {#if client.redirectUris.length === 0}
                 <p class="text-xs text-amber-300">
@@ -456,7 +563,7 @@
 
             {#if !client.revokedUtc}
               <div class="flex shrink-0 items-center gap-2">
-                {#if client.hasClientSecret}
+                {#if client.hasClientSecret && !client.isDynamic}
                   <button
                     type="button"
                     disabled={rotatingClientId === client.clientId}
@@ -493,7 +600,11 @@
         <div>
           <h2 class="text-sm font-semibold text-ink">Client Configuration Snippet</h2>
           <p class="text-xs text-ink-dim">
-            Copy-ready JSON using placeholder <code class="text-ink">&lt;YOUR_PAT&gt;</code> — live tokens are never embedded.
+            {#if snippetFormat === 'stdio'}
+              Local stdio gateway configuration — runs <code class="text-ink">muara</code> without opening HTTP ports.
+            {:else}
+              Copy-ready JSON using placeholder <code class="text-ink">&lt;YOUR_PAT&gt;</code> — live tokens are never embedded.
+            {/if}
           </p>
         </div>
       </div>
@@ -530,14 +641,14 @@
 
       <div>
         <span class="mb-1.5 block text-xs font-medium text-ink-muted">Format</span>
-        <div class="grid grid-cols-2 gap-1 rounded-lg border border-line bg-canvas p-1">
+        <div class="grid grid-cols-3 gap-1 rounded-lg border border-line bg-canvas p-1">
           <button
             type="button"
             onclick={() => {
               snippetFormat = 'standard';
             }}
             class={[
-              'cursor-pointer rounded-md px-3 py-1.5 text-xs font-medium transition-colors',
+              'cursor-pointer rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors',
               snippetFormat === 'standard'
                 ? 'bg-accent/20 text-accent-bright'
                 : 'text-ink-muted hover:text-ink'
@@ -551,13 +662,27 @@
               snippetFormat = 'vscode';
             }}
             class={[
-              'cursor-pointer rounded-md px-3 py-1.5 text-xs font-medium transition-colors',
+              'cursor-pointer rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors',
               snippetFormat === 'vscode'
                 ? 'bg-accent/20 text-accent-bright'
                 : 'text-ink-muted hover:text-ink'
             ]}
           >
             VS Code
+          </button>
+          <button
+            type="button"
+            onclick={() => {
+              snippetFormat = 'stdio';
+            }}
+            class={[
+              'cursor-pointer rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors',
+              snippetFormat === 'stdio'
+                ? 'bg-accent/20 text-accent-bright'
+                : 'text-ink-muted hover:text-ink'
+            ]}
+          >
+            Local (--stdio)
           </button>
         </div>
       </div>

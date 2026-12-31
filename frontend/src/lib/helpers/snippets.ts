@@ -1,4 +1,4 @@
-export type ClientSnippetFormat = 'standard' | 'vscode';
+export type ClientSnippetFormat = 'standard' | 'vscode' | 'stdio';
 
 export function buildEndpointUrl(
   publicBaseUrl: string | null | undefined,
@@ -14,9 +14,27 @@ export function buildEndpointUrl(
 export function buildClientConfigSnippet(
   format: ClientSnippetFormat,
   serverName: string,
-  serverUrl: string
+  serverUrl: string,
+  profileSlug = 'default'
 ): string {
   const safeName = serverName.trim() || 'muara';
+
+  if (format === 'stdio') {
+    const cleanSlug = profileSlug.trim() || 'default';
+    const args = cleanSlug === 'default' ? ['--stdio'] : ['--stdio', '--profile', cleanSlug];
+    return JSON.stringify(
+      {
+        mcpServers: {
+          [safeName]: {
+            command: 'muara',
+            args
+          }
+        }
+      },
+      null,
+      2
+    );
+  }
 
   if (format === 'vscode') {
     return JSON.stringify(
