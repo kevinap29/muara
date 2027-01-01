@@ -9,11 +9,15 @@ import type {
   CreateOAuthClientResult,
   CreatePatRequest,
   CreatePatResult,
+  LiveAuditCaptureStatusDto,
+  LiveAuditPayloadDto,
   OAuthClientDto,
   OverviewDto,
   PatDto,
   ProfileDto,
   RotateOAuthClientSecretResult,
+  SetAuditCaptureRequest,
+  UpdateOAuthClientRequest,
   UpstreamDto,
   UpstreamRefreshResult,
   UpstreamToolsResponseDto,
@@ -205,11 +209,20 @@ export const api = {
   revokePat: (id: string) =>
     request<void>(`/admin/api/pats/${encodeURIComponent(id)}/revoke`, { method: 'POST' }),
 
+  deletePat: (id: string) =>
+    request<void>(`/admin/api/pats/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+
   listOAuthClients: (signal?: AbortSignal) =>
     request<OAuthClientDto[]>('/admin/api/oauth-clients', { signal }),
 
   createOAuthClient: (body: CreateOAuthClientRequest) =>
     request<CreateOAuthClientResult>('/admin/api/oauth-clients', { method: 'POST', body }),
+
+  updateOAuthClient: (clientId: string, body: UpdateOAuthClientRequest) =>
+    request<OAuthClientDto>(`/admin/api/oauth-clients/${encodeURIComponent(clientId)}`, {
+      method: 'PUT',
+      body
+    }),
 
   rotateOAuthClientSecret: (clientId: string) =>
     request<RotateOAuthClientSecretResult>(
@@ -219,6 +232,24 @@ export const api = {
 
   revokeOAuthClient: (clientId: string) =>
     request<void>(`/admin/api/oauth-clients/${encodeURIComponent(clientId)}/revoke`, { method: 'POST' }),
+
+  deleteOAuthClient: (clientId: string) =>
+    request<void>(`/admin/api/oauth-clients/${encodeURIComponent(clientId)}`, { method: 'DELETE' }),
+
+  getAuditCaptureStatus: (signal?: AbortSignal) =>
+    request<LiveAuditCaptureStatusDto>('/admin/api/audit/capture', { signal }),
+
+  setAuditCapture: (body: SetAuditCaptureRequest) =>
+    request<LiveAuditCaptureStatusDto>('/admin/api/audit/capture', { method: 'POST', body }),
+
+  clearAuditCapture: () =>
+    request<void>('/admin/api/audit/capture', { method: 'DELETE' }),
+
+  getAuditPayload: (requestId: string, signal?: AbortSignal) =>
+    request<LiveAuditPayloadDto>(
+      `/admin/api/audit/${encodeURIComponent(requestId)}/payload`,
+      { signal }
+    ),
 
   listAuditLogs: (
     params: { limit: number; beforeUtc?: string | null; filter: AuditFilter },

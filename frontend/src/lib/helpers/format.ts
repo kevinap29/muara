@@ -49,6 +49,24 @@ export function formatDurationMs(ms: number): string {
   return `${Math.round(ms)}ms`;
 }
 
+export function pluralize(count: number, singular: string, plural?: string): string {
+  return count === 1 ? `${count} ${singular}` : `${count} ${plural ?? `${singular}s`}`;
+}
+
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return '0 B';
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  return `${(bytes / 1024).toFixed(1)} KB`;
+}
+
+export function formatJsonPreview(raw: string): string {
+  try {
+    return JSON.stringify(JSON.parse(raw), null, 2);
+  } catch {
+    return raw;
+  }
+}
+
 export function getHealthBadgeClasses(state: HealthState | string): string {
   switch (state) {
     case 'online':
@@ -116,6 +134,32 @@ export function getDecisionBadgeClasses(decision: string): string {
       return 'border-rose-500/30 bg-rose-500/10 text-rose-300';
     default:
       return 'border-zinc-700 bg-zinc-800/70 text-zinc-300';
+  }
+}
+
+export function getDecisionDotClasses(decision: string): string {
+  switch (decision) {
+    case 'allow':
+      return 'bg-emerald-400';
+    case 'deny':
+      return 'bg-amber-400';
+    case 'error':
+      return 'bg-rose-400';
+    default:
+      return 'bg-zinc-500';
+  }
+}
+
+export function getDecisionTextClasses(decision: string): string {
+  switch (decision) {
+    case 'allow':
+      return 'text-emerald-300';
+    case 'deny':
+      return 'text-amber-300';
+    case 'error':
+      return 'text-rose-300';
+    default:
+      return 'text-zinc-400';
   }
 }
 

@@ -185,6 +185,13 @@ public sealed class ToolCatalogAggregator(
         string profileSlug,
         string publicToolName,
         IReadOnlyDictionary<string, JsonElement>? arguments,
+        CancellationToken ct = default) =>
+        (await CallToolWithMetadataAsync(profileSlug, publicToolName, arguments, ct).ConfigureAwait(false)).Result;
+
+    public async Task<ToolCallExecution> CallToolWithMetadataAsync(
+        string profileSlug,
+        string publicToolName,
+        IReadOnlyDictionary<string, JsonElement>? arguments,
         CancellationToken ct = default)
     {
         var normalizedProfile = string.IsNullOrWhiteSpace(profileSlug)
@@ -194,12 +201,15 @@ public sealed class ToolCatalogAggregator(
         var catalogResult = await GetProfileCatalogAsync(normalizedProfile, ct).ConfigureAwait(false);
         if (catalogResult.IsFailure)
         {
-            return McpErrorResultBuilder.Create(
-                catalogResult.Error!.ErrorCode,
-                upstream: null,
-                profile: normalizedProfile,
-                message: catalogResult.Error.Message,
-                retryable: false);
+            return new ToolCallExecution(
+                McpErrorResultBuilder.Create(
+                    catalogResult.Error!.ErrorCode,
+                    upstream: null,
+                    profile: normalizedProfile,
+                    message: catalogResult.Error.Message,
+                    retryable: false),
+                UpstreamSlug: null,
+                TransportType: null);
         }
 
         var catalog = catalogResult.Value!;
@@ -208,12 +218,20 @@ public sealed class ToolCatalogAggregator(
             // Check if the tool belongs to a paused or offline upstream in this profile to give a crisp diagnostic.
             var fallbackError = await TryResolveUnavailableUpstreamErrorAsync(normalizedProfile, publicToolName, ct)
                 .ConfigureAwait(false);
-            return fallbackError ?? McpErrorResultBuilder.Create(
-                MuaraConstants.ErrorCodes.ToolNotFound,
-                upstream: null,
-                profile: normalizedProfile,
-                message: $"Tool '{publicToolName}' is not available in profile '{normalizedProfile}'.",
-                retryable: false);
+            if (fallbackError is not null)
+            {
+                return fallbackError;
+            }
+
+            return new ToolCallExecution(
+                McpErrorResultBuilder.Create(
+                    MuaraConstants.ErrorCodes.ToolNotFound,
+                    upstream: null,
+                    profile: normalizedProfile,
+                    message: $"Tool '{publicToolName}' is not available in profile '{normalizedProfile}'.",
+                    retryable: false),
+                UpstreamSlug: null,
+                TransportType: null);
         }
 
         await using var db = await dbContextFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
@@ -224,33 +242,42 @@ public sealed class ToolCatalogAggregator(
 
         if (upstreamEntity is null)
         {
-            return McpErrorResultBuilder.Create(
-                MuaraConstants.ErrorCodes.ToolNotFound,
-                route.UpstreamSlug,
-                normalizedProfile,
-                $"Upstream '{route.UpstreamSlug}' no longer exists.",
-                retryable: false);
+            return new ToolCallExecution(
+                McpErrorResultBuilder.Create(
+                    MuaraConstants.ErrorCodes.ToolNotFound,
+                    route.UpstreamSlug,
+                    normalizedProfile,
+                    $"Upstream '{route.UpstreamSlug}' no longer exists.",
+                    retryable: false),
+                UpstreamSlug: route.UpstreamSlug,
+                TransportType: null);
         }
 
         if (!upstreamEntity.Enabled)
         {
             circuitBreaker.SetPaused(upstreamEntity.Slug, paused: true);
-            return McpErrorResultBuilder.Create(
-                MuaraConstants.ErrorCodes.UpstreamPaused,
-                upstreamEntity.Slug,
-                normalizedProfile,
-                $"Upstream '{upstreamEntity.Slug}' is paused.",
-                retryable: false);
+            return new ToolCallExecution(
+                McpErrorResultBuilder.Create(
+                    MuaraConstants.ErrorCodes.UpstreamPaused,
+                    upstreamEntity.Slug,
+                    normalizedProfile,
+                    $"Upstream '{upstreamEntity.Slug}' is paused.",
+                    retryable: false),
+                UpstreamSlug: upstreamEntity.Slug,
+                TransportType: upstreamEntity.TransportType);
         }
 
         if (!circuitBreaker.CanAttempt(upstreamEntity.Slug))
         {
-            return McpErrorResultBuilder.Create(
-                MuaraConstants.ErrorCodes.UpstreamOffline,
-                upstreamEntity.Slug,
-                normalizedProfile,
-                $"Upstream '{upstreamEntity.Slug}' is currently unreachable.",
-                retryable: true);
+            return new ToolCallExecution(
+                McpErrorResultBuilder.Create(
+                    MuaraConstants.ErrorCodes.UpstreamOffline,
+                    upstreamEntity.Slug,
+                    normalizedProfile,
+                    $"Upstream '{upstreamEntity.Slug}' is currently unreachable.",
+                    retryable: true),
+                UpstreamSlug: upstreamEntity.Slug,
+                TransportType: upstreamEntity.TransportType);
         }
 
         var targetResult = BuildTarget(upstreamEntity);
@@ -259,12 +286,15 @@ public sealed class ToolCatalogAggregator(
             var targetError = targetResult.Error!;
             circuitBreaker.RecordFailure(upstreamEntity.Slug, targetError.ErrorCode);
             await PersistHealthAsync(upstreamEntity.Slug, ct).ConfigureAwait(false);
-            return McpErrorResultBuilder.Create(
-                targetError.ErrorCode,
-                upstreamEntity.Slug,
-                normalizedProfile,
-                targetError.Message,
-                retryable: false);
+            return new ToolCallExecution(
+                McpErrorResultBuilder.Create(
+                    targetError.ErrorCode,
+                    upstreamEntity.Slug,
+                    normalizedProfile,
+                    targetError.Message,
+                    retryable: false),
+                UpstreamSlug: upstreamEntity.Slug,
+                TransportType: upstreamEntity.TransportType);
         }
 
         var callResult = await proxyClient
@@ -283,7 +313,7 @@ public sealed class ToolCatalogAggregator(
             circuitBreaker.RecordSuccess(upstreamEntity.Slug);
         }
 
-        return callResult;
+        return new ToolCallExecution(callResult, upstreamEntity.Slug, upstreamEntity.TransportType);
     }
 
     private async Task<UpstreamDiscoveryResult> RefreshEntityAsync(
@@ -297,12 +327,35 @@ public sealed class ToolCatalogAggregator(
         await gate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            if (!entity.Enabled)
+            var startGeneration = _upstreamGenerations.GetOrAdd(entity.Slug, 0);
+
+            UpstreamEntity? currentEntity;
+            await using (var db = await dbContextFactory.CreateDbContextAsync(ct).ConfigureAwait(false))
             {
-                circuitBreaker.SetPaused(entity.Slug, paused: true);
-                await proxyClient.InvalidateSessionAsync(entity.Slug, ct).ConfigureAwait(false);
+                currentEntity = await db.Upstreams
+                    .AsNoTracking()
+                    .FirstOrDefaultAsync(u => u.Slug == entity.Slug, ct)
+                    .ConfigureAwait(false);
+            }
+
+            if (currentEntity is null)
+            {
                 notifyCatalogChanged = EvictUpstreamCore(entity.Slug);
-                await PersistHealthAsync(entity.Slug, ct).ConfigureAwait(false);
+                result = new UpstreamDiscoveryResult(
+                    false,
+                    null,
+                    null,
+                    0,
+                    [],
+                    MuaraConstants.ErrorCodes.NotFound,
+                    $"Upstream '{entity.Slug}' was not found.");
+            }
+            else if (!currentEntity.Enabled)
+            {
+                circuitBreaker.SetPaused(currentEntity.Slug, paused: true);
+                await proxyClient.InvalidateSessionAsync(currentEntity.Slug, ct).ConfigureAwait(false);
+                notifyCatalogChanged = EvictUpstreamCore(currentEntity.Slug);
+                await PersistHealthAsync(currentEntity.Slug, ct).ConfigureAwait(false);
 
                 result = new UpstreamDiscoveryResult(
                     false,
@@ -311,9 +364,9 @@ public sealed class ToolCatalogAggregator(
                     0,
                     [],
                     MuaraConstants.ErrorCodes.UpstreamPaused,
-                    $"Upstream '{entity.Slug}' is paused.");
+                    $"Upstream '{currentEntity.Slug}' is paused.");
             }
-            else if (!forceAttempt && _discoveredTools.TryGetValue(entity.Slug, out var cachedTools))
+            else if (!forceAttempt && _discoveredTools.TryGetValue(currentEntity.Slug, out var cachedTools))
             {
                 return new UpstreamDiscoveryResult(
                     true,
@@ -324,7 +377,7 @@ public sealed class ToolCatalogAggregator(
                     null,
                     null);
             }
-            else if (!forceAttempt && !circuitBreaker.CanAttempt(entity.Slug))
+            else if (!forceAttempt && !circuitBreaker.CanAttempt(currentEntity.Slug))
             {
                 return new UpstreamDiscoveryResult(
                     false,
@@ -333,20 +386,18 @@ public sealed class ToolCatalogAggregator(
                     0,
                     [],
                     MuaraConstants.ErrorCodes.UpstreamOffline,
-                    $"Upstream '{entity.Slug}' circuit breaker is open.");
+                    $"Upstream '{currentEntity.Slug}' circuit breaker is open.");
             }
             else
             {
-                var startGeneration = _upstreamGenerations.GetOrAdd(entity.Slug, 0);
-
-                var targetResult = BuildTarget(entity);
+                var targetResult = BuildTarget(currentEntity);
                 if (targetResult.IsFailure)
                 {
                     var targetError = targetResult.Error!;
-                    if (_upstreamGenerations.GetOrAdd(entity.Slug, 0) == startGeneration)
+                    if (_upstreamGenerations.GetOrAdd(currentEntity.Slug, 0) == startGeneration)
                     {
-                        circuitBreaker.RecordFailure(entity.Slug, targetError.ErrorCode);
-                        await PersistHealthAsync(entity.Slug, ct).ConfigureAwait(false);
+                        circuitBreaker.RecordFailure(currentEntity.Slug, targetError.ErrorCode);
+                        await PersistHealthAsync(currentEntity.Slug, ct).ConfigureAwait(false);
                     }
 
                     return new UpstreamDiscoveryResult(
@@ -361,47 +412,74 @@ public sealed class ToolCatalogAggregator(
 
                 var discovery = await proxyClient.DiscoverToolsAsync(targetResult.Value!, ct).ConfigureAwait(false);
 
-                // Prevent an in-flight discovery from overwriting state if the upstream was evicted, paused, or deleted.
-                if (_upstreamGenerations.GetOrAdd(entity.Slug, 0) != startGeneration)
+                // Prevent an in-flight discovery from resurrecting state if the upstream was evicted, paused, or deleted.
+                if (_upstreamGenerations.GetOrAdd(currentEntity.Slug, 0) != startGeneration)
                 {
                     return discovery;
                 }
 
-                if (discovery.Reachable)
+                bool? stillEnabled;
+                await using (var verifyDb = await dbContextFactory.CreateDbContextAsync(ct).ConfigureAwait(false))
                 {
-                    circuitBreaker.RecordSuccess(entity.Slug);
+                    stillEnabled = await verifyDb.Upstreams
+                        .AsNoTracking()
+                        .Where(u => u.Slug == currentEntity.Slug)
+                        .Select(u => (bool?)u.Enabled)
+                        .FirstOrDefaultAsync(ct)
+                        .ConfigureAwait(false);
+                }
+
+                if (stillEnabled is null)
+                {
+                    notifyCatalogChanged = EvictUpstreamCore(currentEntity.Slug);
+                    result = new UpstreamDiscoveryResult(
+                        false,
+                        null,
+                        null,
+                        discovery.LatencyMs,
+                        [],
+                        MuaraConstants.ErrorCodes.NotFound,
+                        $"Upstream '{currentEntity.Slug}' was not found.");
+                }
+                else if (!stillEnabled.Value || _upstreamGenerations.GetOrAdd(currentEntity.Slug, 0) != startGeneration)
+                {
+                    return discovery;
+                }
+                else if (discovery.Reachable)
+                {
+                    circuitBreaker.RecordSuccess(currentEntity.Slug);
                     IReadOnlyList<Tool> immutableSnapshot = discovery.Tools.Count == 0
                         ? []
                         : Array.AsReadOnly(discovery.Tools.ToArray());
-                    _discoveredTools[entity.Slug] = immutableSnapshot;
+                    _discoveredTools[currentEntity.Slug] = immutableSnapshot;
 
                     var newFp = ComputeToolsFingerprint(discovery.Tools);
-                    var previousFp = _toolFingerprints.TryGetValue(entity.Slug, out var oldFp) ? oldFp : null;
-                    _toolFingerprints[entity.Slug] = newFp;
+                    var previousFp = _toolFingerprints.TryGetValue(currentEntity.Slug, out var oldFp) ? oldFp : null;
+                    _toolFingerprints[currentEntity.Slug] = newFp;
 
-                    await PersistHealthAsync(entity.Slug, ct).ConfigureAwait(false);
+                    await PersistHealthAsync(currentEntity.Slug, ct).ConfigureAwait(false);
                     notifyCatalogChanged = !string.Equals(previousFp, newFp, StringComparison.Ordinal);
+                    result = discovery;
                 }
                 else
                 {
-                    circuitBreaker.RecordFailure(entity.Slug, discovery.ErrorCode ?? MuaraConstants.ErrorCodes.UpstreamOffline);
-                    var snapshot = circuitBreaker.GetSnapshot(entity.Slug);
+                    circuitBreaker.RecordFailure(currentEntity.Slug, discovery.ErrorCode ?? MuaraConstants.ErrorCodes.UpstreamOffline);
+                    var snapshot = circuitBreaker.GetSnapshot(currentEntity.Slug);
                     if (string.Equals(snapshot.HealthState, MuaraConstants.HealthStates.Offline, StringComparison.Ordinal))
                     {
-                        var removed = _discoveredTools.TryRemove(entity.Slug, out _);
-                        _toolFingerprints.TryRemove(entity.Slug, out _);
+                        var removed = _discoveredTools.TryRemove(currentEntity.Slug, out _);
+                        _toolFingerprints.TryRemove(currentEntity.Slug, out _);
                         notifyCatalogChanged = removed;
                     }
 
-                    await PersistHealthAsync(entity.Slug, ct).ConfigureAwait(false);
+                    await PersistHealthAsync(currentEntity.Slug, ct).ConfigureAwait(false);
                     logger.LogDebug(
                         "Upstream '{Upstream}' refresh failed ({ErrorCode}); state={HealthState}.",
-                        entity.Slug,
+                        currentEntity.Slug,
                         discovery.ErrorCode,
                         snapshot.HealthState);
+                    result = discovery;
                 }
-
-                result = discovery;
             }
         }
         finally
@@ -543,7 +621,7 @@ public sealed class ToolCatalogAggregator(
             envSecretFingerprint));
     }
 
-    private async Task<CallToolResult?> TryResolveUnavailableUpstreamErrorAsync(
+    private async Task<ToolCallExecution?> TryResolveUnavailableUpstreamErrorAsync(
         string profileSlug,
         string publicToolName,
         CancellationToken ct)
@@ -572,24 +650,30 @@ public sealed class ToolCatalogAggregator(
         {
             if (!matched.Enabled)
             {
-                return McpErrorResultBuilder.Create(
-                    MuaraConstants.ErrorCodes.UpstreamPaused,
+                return new ToolCallExecution(
+                    McpErrorResultBuilder.Create(
+                        MuaraConstants.ErrorCodes.UpstreamPaused,
+                        matched.Slug,
+                        profileSlug,
+                        $"Upstream '{matched.Slug}' is paused.",
+                        retryable: false),
                     matched.Slug,
-                    profileSlug,
-                    $"Upstream '{matched.Slug}' is paused.",
-                    retryable: false);
+                    matched.TransportType);
             }
 
             var snap = circuitBreaker.GetSnapshot(matched.Slug);
             if (string.Equals(snap.HealthState, MuaraConstants.HealthStates.Offline, StringComparison.Ordinal) ||
                 string.Equals(snap.HealthState, MuaraConstants.HealthStates.Degraded, StringComparison.Ordinal))
             {
-                return McpErrorResultBuilder.Create(
-                    MuaraConstants.ErrorCodes.UpstreamOffline,
+                return new ToolCallExecution(
+                    McpErrorResultBuilder.Create(
+                        MuaraConstants.ErrorCodes.UpstreamOffline,
+                        matched.Slug,
+                        profileSlug,
+                        $"Upstream '{matched.Slug}' is currently unreachable.",
+                        retryable: true),
                     matched.Slug,
-                    profileSlug,
-                    $"Upstream '{matched.Slug}' is currently unreachable.",
-                    retryable: true);
+                    matched.TransportType);
             }
         }
 
@@ -600,6 +684,7 @@ public sealed class ToolCatalogAggregator(
             .Select(u => new
             {
                 u.Slug,
+                u.TransportType,
                 Paused = !u.Enabled,
                 State = circuitBreaker.GetSnapshot(u.Slug).HealthState
             })
@@ -612,18 +697,24 @@ public sealed class ToolCatalogAggregator(
         {
             var only = unavailable[0];
             return only.Paused
-                ? McpErrorResultBuilder.Create(
-                    MuaraConstants.ErrorCodes.UpstreamPaused,
+                ? new ToolCallExecution(
+                    McpErrorResultBuilder.Create(
+                        MuaraConstants.ErrorCodes.UpstreamPaused,
+                        only.Slug,
+                        profileSlug,
+                        $"Tool '{publicToolName}' is unavailable because upstream '{only.Slug}' is paused.",
+                        retryable: false),
                     only.Slug,
-                    profileSlug,
-                    $"Tool '{publicToolName}' is unavailable because upstream '{only.Slug}' is paused.",
-                    retryable: false)
-                : McpErrorResultBuilder.Create(
-                    MuaraConstants.ErrorCodes.UpstreamOffline,
+                    only.TransportType)
+                : new ToolCallExecution(
+                    McpErrorResultBuilder.Create(
+                        MuaraConstants.ErrorCodes.UpstreamOffline,
+                        only.Slug,
+                        profileSlug,
+                        $"Tool '{publicToolName}' is unavailable because upstream '{only.Slug}' is currently unreachable.",
+                        retryable: true),
                     only.Slug,
-                    profileSlug,
-                    $"Tool '{publicToolName}' is unavailable because upstream '{only.Slug}' is currently unreachable.",
-                    retryable: true);
+                    only.TransportType);
         }
 
         return null;

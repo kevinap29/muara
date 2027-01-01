@@ -1,10 +1,7 @@
 using System.Diagnostics;
 using System.Text.Json;
-using Microsoft.EntityFrameworkCore;
 using ModelContextProtocol.Protocol;
-using Muara.Core.Common;
 using Muara.Core.Contracts;
-using Muara.Core.Data;
 using Muara.Proxy;
 
 namespace Muara.Server.Services;
@@ -14,7 +11,7 @@ internal static class McpToolAuditHelper
     public static async Task<CallToolResult> InvokeAndAuditAsync(
         IToolCatalogAggregator aggregator,
         IAuditLogWriter auditLogWriter,
-        IDbContextFactory<MuaraDbContext>? dbContextFactory,
+        LiveAuditPayloadBuffer? payloadBuffer,
         string requestId,
         string actorType,
         string profileSlug,
@@ -23,9 +20,12 @@ internal static class McpToolAuditHelper
         CancellationToken ct)
     {
         var sw = Stopwatch.StartNew();
-        var result = await aggregator.CallToolAsync(profileSlug, toolName, arguments, ct).ConfigureAwait(false);
+        var execution = await aggregator
+            .CallToolWithMetadataAsync(profileSlug, toolName, arguments, ct)
+            .ConfigureAwait(false);
         sw.Stop();
 
+        var result = execution.Result;
         string? gatewayUpstream = null;
         string? gatewayErrorCode = null;
         var isGatewayError = McpErrorResultBuilder.IsGatewayError(result);
@@ -42,12 +42,10 @@ internal static class McpToolAuditHelper
             }
         }
 
-        var transportType = await TryResolveTransportTypeAsync(
-            dbContextFactory,
-            profileSlug,
-            toolName,
-            gatewayUpstream,
-            ct).ConfigureAwait(false);
+        var upstreamSlug = !string.IsNullOrWhiteSpace(execution.UpstreamSlug)
+            ? execution.UpstreamSlug
+            : gatewayUpstream;
+        var transportType = execution.TransportType;
 
         var decision = result.IsError == true
             ? ServerConstants.Decisions.Error
@@ -59,12 +57,25 @@ internal static class McpToolAuditHelper
                 ? $"Tool '{toolName}' returned an upstream application error."
                 : $"Tool '{toolName}' executed successfully.";
 
+        var recordedAt = DateTimeOffset.UtcNow;
+        payloadBuffer?.Record(
+            requestId,
+            recordedAt,
+            upstreamSlug,
+            transportType,
+            toolName,
+            decision,
+            gatewayErrorCode,
+            sw.ElapsedMilliseconds,
+            arguments,
+            result);
+
         await auditLogWriter.WriteAsync(
             new AuditLogEntry(
                 requestId,
                 actorType,
                 profileSlug,
-                gatewayUpstream,
+                upstreamSlug,
                 toolName,
                 decision,
                 gatewayErrorCode,
@@ -74,54 +85,5 @@ internal static class McpToolAuditHelper
             ct).ConfigureAwait(false);
 
         return result;
-    }
-
-    private static async Task<string?> TryResolveTransportTypeAsync(
-        IDbContextFactory<MuaraDbContext>? dbContextFactory,
-        string profileSlug,
-        string toolName,
-        string? upstreamSlug,
-        CancellationToken ct)
-    {
-        if (dbContextFactory is null)
-        {
-            return null;
-        }
-
-        try
-        {
-            await using var db = await dbContextFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
-            if (!string.IsNullOrWhiteSpace(upstreamSlug))
-            {
-                return await db.Upstreams
-                    .AsNoTracking()
-                    .Where(u => u.Slug == upstreamSlug)
-                    .Select(u => u.TransportType)
-                    .FirstOrDefaultAsync(ct)
-                    .ConfigureAwait(false);
-            }
-
-            var attached = await db.ProfileUpstreams
-                .AsNoTracking()
-                .Where(pu => pu.Enabled && pu.Profile.Slug == profileSlug)
-                .Select(pu => new { pu.Upstream.Slug, pu.Upstream.TransportType })
-                .ToListAsync(ct)
-                .ConfigureAwait(false);
-
-            if (attached.Count == 1)
-            {
-                return attached[0].TransportType;
-            }
-
-            var prefixMatch = attached
-                .OrderByDescending(u => u.Slug.Length)
-                .FirstOrDefault(u => toolName.StartsWith(u.Slug + "__", StringComparison.Ordinal));
-
-            return prefixMatch?.TransportType;
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            return null;
-        }
     }
 }

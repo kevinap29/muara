@@ -308,7 +308,6 @@ public static class StdioGatewayHost
                 services.GetService<StdioSessionNotifier>()?.AttachServer(request.Server);
                 var aggregator = services.GetRequiredService<IToolCatalogAggregator>();
                 var auditLogWriter = services.GetRequiredService<IAuditLogWriter>();
-                var dbContextFactory = services.GetService<IDbContextFactory<MuaraDbContext>>();
 
                 var toolName = request.Params?.Name ?? string.Empty;
                 var args = request.Params?.Arguments is null
@@ -318,7 +317,7 @@ public static class StdioGatewayHost
                 return await McpToolAuditHelper.InvokeAndAuditAsync(
                     aggregator,
                     auditLogWriter,
-                    dbContextFactory,
+                    payloadBuffer: null,
                     Guid.NewGuid().ToString("N"),
                     ServerConstants.ActorTypes.StdioLocal,
                     profileSlug,

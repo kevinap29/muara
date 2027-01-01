@@ -31,12 +31,14 @@ public static class MuaraOptionsBinder
         target.Auth ??= new AuthOptions();
 
         var prevAllowedAdminHosts = target.Host.AllowedAdminHosts;
+        var prevTrustedProxyNetworks = target.Host.TrustedProxyNetworks;
         var prevAllowedRedirectUriPatterns = target.Auth.AllowedRedirectUriPatterns;
         var prevAllowedOrigins = target.Auth.AllowedOrigins;
         var prevAllowedStdioCommands = target.Security.AllowedStdioCommands;
         var prevAllowedStdioWorkingDirs = target.Security.AllowedStdioWorkingDirs;
 
         target.Host.AllowedAdminHosts = [];
+        target.Host.TrustedProxyNetworks = [];
         target.Auth.AllowedRedirectUriPatterns = [];
         target.Auth.AllowedOrigins = [];
         target.Security.AllowedStdioCommands = [];
@@ -55,6 +57,12 @@ public static class MuaraOptionsBinder
             configuration,
             section.GetSection(nameof(MuaraOptions.Host)).GetSection(nameof(HostOptions.AllowedAdminHosts)),
             prevAllowedAdminHosts,
+            StringComparer.OrdinalIgnoreCase);
+
+        target.Host.TrustedProxyNetworks = BindStringListOrKeep(
+            configuration,
+            section.GetSection(nameof(MuaraOptions.Host)).GetSection(nameof(HostOptions.TrustedProxyNetworks)),
+            prevTrustedProxyNetworks,
             StringComparer.OrdinalIgnoreCase);
 
         target.Auth.AllowedRedirectUriPatterns = BindStringListOrKeep(

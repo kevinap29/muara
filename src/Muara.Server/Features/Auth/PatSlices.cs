@@ -5,6 +5,7 @@ using Microsoft.EntityFrameworkCore;
 using Muara.Core.Common;
 using Muara.Core.Data;
 using Muara.Core.Mediator;
+using Muara.Server.Endpoints;
 using Muara.Server.Security;
 
 namespace Muara.Server.Features.Auth;
@@ -29,6 +30,8 @@ public sealed record CreatePatCommand(
 public sealed record ListPatsQuery : IRequest<Result<IReadOnlyList<PatDto>>>;
 
 public sealed record RevokePatCommand(string Id) : IRequest<Result>;
+
+public sealed record DeletePatCommand(string Id) : IRequest<Result>;
 
 public sealed partial class CreatePatCommandValidator : AbstractValidator<CreatePatCommand>
 {
@@ -56,6 +59,16 @@ public sealed partial class CreatePatCommandValidator : AbstractValidator<Create
 public sealed class RevokePatCommandValidator : AbstractValidator<RevokePatCommand>
 {
     public RevokePatCommandValidator()
+    {
+        RuleFor(x => x.Id)
+            .NotEmpty()
+            .MaximumLength(64);
+    }
+}
+
+public sealed class DeletePatCommandValidator : AbstractValidator<DeletePatCommand>
+{
+    public DeletePatCommandValidator()
     {
         RuleFor(x => x.Id)
             .NotEmpty()
@@ -196,6 +209,51 @@ public sealed class RevokePatHandler(
                 setters => setters.SetProperty(p => p.RevokedUtc, now),
                 ct)
             .ConfigureAwait(false);
+
+        return Result.Success();
+    }
+}
+
+public sealed class DeletePatHandler(
+    IDbContextFactory<MuaraDbContext> dbContextFactory) : IRequestHandler<DeletePatCommand, Result>
+{
+    public async Task<Result> HandleAsync(DeletePatCommand request, CancellationToken ct = default)
+    {
+        await using var db = await dbContextFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
+        var existing = await db.Pats
+            .AsNoTracking()
+            .Where(p => p.Id == request.Id)
+            .Select(p => new { p.Id, p.RevokedUtc, p.ExpiresUtc })
+            .FirstOrDefaultAsync(ct)
+            .ConfigureAwait(false);
+
+        if (existing is null)
+        {
+            return Result.Failure(
+                MuaraConstants.ErrorCodes.NotFound,
+                $"PAT '{request.Id}' was not found.");
+        }
+
+        var nowUtc = DateTimeOffset.UtcNow;
+        var canDelete = existing.RevokedUtc is not null || OAuthEndpoints.IsExpiredUtc(existing.ExpiresUtc, nowUtc);
+        if (!canDelete)
+        {
+            return Result.Failure(
+                MuaraConstants.ErrorCodes.Conflict,
+                "Active PATs must be revoked or expired before deletion.");
+        }
+
+        var deleted = await db.Pats
+            .Where(p => p.Id == request.Id && p.RevokedUtc == existing.RevokedUtc && p.ExpiresUtc == existing.ExpiresUtc)
+            .ExecuteDeleteAsync(ct)
+            .ConfigureAwait(false);
+
+        if (deleted == 0)
+        {
+            return Result.Failure(
+                MuaraConstants.ErrorCodes.NotFound,
+                $"PAT '{request.Id}' was not found.");
+        }
 
         return Result.Success();
     }

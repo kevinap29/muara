@@ -1,6 +1,6 @@
 <script lang="ts">
   import AlertTriangle from '@lucide/svelte/icons/alert-triangle';
-  import type { Attachment } from 'svelte/attachments';
+  import { modalLifecycle } from '../helpers/dialog';
 
   interface Props {
     open: boolean;
@@ -25,17 +25,6 @@
     onConfirm,
     onCancel
   }: Props = $props();
-
-  const modalLifecycle: Attachment<HTMLDialogElement> = (dialog) => {
-    if (!dialog.open) {
-      dialog.showModal();
-    }
-    return () => {
-      if (dialog.open) {
-        dialog.close();
-      }
-    };
-  };
 
   function handleBackdropClick(event: MouseEvent): void {
     if (busy) return;

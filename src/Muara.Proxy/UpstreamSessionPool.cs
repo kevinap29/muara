@@ -118,18 +118,25 @@ public sealed class UpstreamSessionPool(
     {
         _disposed = true;
 
+        var shutdownSec = Math.Clamp(options.Value.Proxy.StdioShutdownTimeoutSeconds, 1, 10);
+        var gateTimeout = TimeSpan.FromSeconds(shutdownSec);
+
         foreach (var kvp in _slots)
         {
             var slot = kvp.Value;
-            await slot.Gate.WaitAsync().ConfigureAwait(false);
+            var acquired = false;
             try
             {
+                acquired = await slot.Gate.WaitAsync(gateTimeout).ConfigureAwait(false);
                 await DisposeSlotContentsAsync(slot).ConfigureAwait(false);
             }
             finally
             {
-                slot.Gate.Release();
-                slot.Gate.Dispose();
+                if (acquired)
+                {
+                    slot.Gate.Release();
+                    slot.Gate.Dispose();
+                }
             }
         }
 
@@ -138,11 +145,7 @@ public sealed class UpstreamSessionPool(
 
     private static async Task DisposeSlotContentsAsync(SessionSlot slot)
     {
-        var client = slot.Client;
-        var transport = slot.Transport;
-        slot.Client = null;
-        slot.Transport = null;
-        slot.Fingerprint = null;
+        var (client, transport) = slot.TakeResources();
 
         if (client is not null)
         {
@@ -269,9 +272,26 @@ public sealed class UpstreamSessionPool(
 
     private sealed class SessionSlot
     {
+        private McpClient? _client;
+        private HttpClientTransport? _transport;
+
         public SemaphoreSlim Gate { get; } = new(1, 1);
-        public McpClient? Client { get; set; }
-        public HttpClientTransport? Transport { get; set; }
+        public McpClient? Client
+        {
+            get => Volatile.Read(ref _client);
+            set => Volatile.Write(ref _client, value);
+        }
+        public HttpClientTransport? Transport
+        {
+            get => Volatile.Read(ref _transport);
+            set => Volatile.Write(ref _transport, value);
+        }
         public string? Fingerprint { get; set; }
+
+        public (McpClient? Client, HttpClientTransport? Transport) TakeResources()
+        {
+            Fingerprint = null;
+            return (Interlocked.Exchange(ref _client, null), Interlocked.Exchange(ref _transport, null));
+        }
     }
 }

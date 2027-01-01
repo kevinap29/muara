@@ -55,7 +55,8 @@ public static class MuaraHostBuilder
             serverOptions.Listen(adminIp, startupOptions.Host.AdminPort);
         });
 
-        builder.Services.Configure<ForwardedHeadersOptions>(ClientIpResolver.ConfigureForwardedHeaders);
+        builder.Services.Configure<ForwardedHeadersOptions>(opts =>
+            ClientIpResolver.ConfigureForwardedHeaders(opts, startupOptions.Host.TrustedProxyNetworks));
         builder.Services.AddMuaraCore(builder.Configuration, configureOverride);
         builder.Services.AddMuaraProxy();
         builder.Services.AddMuaraServer();
@@ -73,8 +74,8 @@ public static class MuaraHostBuilder
             {
                 opts.Stateless = false;
                 opts.PerSessionExecutionContext = false;
-                opts.IdleTimeout = TimeSpan.FromMinutes(30);
-                opts.MaxIdleSessionCount = 200;
+                opts.IdleTimeout = ServerConstants.DefaultSessionIdleTimeout;
+                opts.MaxIdleSessionCount = ServerConstants.DefaultMaxIdleSessionCount;
             })
             .WithListToolsHandler(PublicMcpEndpoints.HandleListToolsAsync)
             .WithCallToolHandler(PublicMcpEndpoints.HandleCallToolAsync);
@@ -143,6 +144,19 @@ public static class MuaraHostBuilder
         if (!IPAddress.TryParse(options.Host.AdminBindAddress, out _))
         {
             errors.Add("Host:AdminBindAddress must be a valid IP address.");
+        }
+
+        if (options.Host.TrustedProxyNetworks is { Count: > 0 } trustedNetworks)
+        {
+            foreach (var rawNetwork in trustedNetworks)
+            {
+                if (string.IsNullOrWhiteSpace(rawNetwork) ||
+                    !System.Net.IPNetwork.TryParse(rawNetwork.Trim(), out _))
+                {
+                    errors.Add("Host:TrustedProxyNetworks must contain valid CIDR network entries.");
+                    break;
+                }
+            }
         }
 
         if (!string.IsNullOrWhiteSpace(options.Host.PublicBaseUrl))

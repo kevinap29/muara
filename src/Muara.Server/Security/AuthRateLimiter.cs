@@ -101,14 +101,9 @@ public sealed class AuthRateLimiter
                 return existing.FailureCount >= _maxFailures;
             }
 
-            if (_buckets.Count >= _maxBuckets)
-            {
-                EvictExpiredLocked(now);
-            }
-
             if (_buckets.Count >= _maxBuckets && !_buckets.ContainsKey(key))
             {
-                EvictOldestLocked();
+                EvictExpiredAndEnsureCapacityLocked(now);
             }
 
             _buckets[key] = new WindowEntry
@@ -149,14 +144,9 @@ public sealed class AuthRateLimiter
                 return true;
             }
 
-            if (_buckets.Count >= _maxBuckets)
-            {
-                EvictExpiredLocked(now);
-            }
-
             if (_buckets.Count >= _maxBuckets && !_buckets.ContainsKey(key))
             {
-                EvictOldestLocked();
+                EvictExpiredAndEnsureCapacityLocked(now);
             }
 
             _buckets[key] = new WindowEntry
@@ -198,46 +188,56 @@ public sealed class AuthRateLimiter
         }
     }
 
-    private void EvictExpiredLocked(DateTimeOffset now)
+    private void EvictExpiredAndEnsureCapacityLocked(DateTimeOffset now)
     {
         List<string>? expired = null;
+        string? oldestUnlockedKey = null;
+        var oldestUnlockedSeen = DateTimeOffset.MaxValue;
+        string? oldestLockedKey = null;
+        var oldestLockedSeen = DateTimeOffset.MaxValue;
+
         foreach (var (key, entry) in _buckets)
         {
             if (now >= entry.WindowEndUtc)
             {
                 expired ??= [];
                 expired.Add(key);
+                continue;
+            }
+
+            if (entry.FailureCount < _maxFailures)
+            {
+                if (entry.LastSeenUtc < oldestUnlockedSeen)
+                {
+                    oldestUnlockedSeen = entry.LastSeenUtc;
+                    oldestUnlockedKey = key;
+                }
+            }
+            else if (entry.LastSeenUtc < oldestLockedSeen)
+            {
+                oldestLockedSeen = entry.LastSeenUtc;
+                oldestLockedKey = key;
             }
         }
 
-        if (expired is null)
+        if (expired is not null)
+        {
+            foreach (var key in expired)
+            {
+                _buckets.Remove(key);
+            }
+        }
+
+        if (_buckets.Count < _maxBuckets)
         {
             return;
         }
 
-        foreach (var key in expired)
+        // Never evict an actively locked-out bucket before expired or unlocked buckets.
+        var victimKey = oldestUnlockedKey ?? oldestLockedKey;
+        if (victimKey is not null)
         {
-            _buckets.Remove(key);
-        }
-    }
-
-    private void EvictOldestLocked()
-    {
-        string? oldestKey = null;
-        var oldestSeen = DateTimeOffset.MaxValue;
-
-        foreach (var (key, entry) in _buckets)
-        {
-            if (entry.LastSeenUtc < oldestSeen)
-            {
-                oldestSeen = entry.LastSeenUtc;
-                oldestKey = key;
-            }
-        }
-
-        if (oldestKey is not null)
-        {
-            _buckets.Remove(oldestKey);
+            _buckets.Remove(victimKey);
         }
     }
 

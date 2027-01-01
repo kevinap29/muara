@@ -232,7 +232,15 @@ public sealed class StdioUpstreamClient(
             return;
         }
 
-        await slot.Gate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await slot.Gate.WaitAsync(ct).ConfigureAwait(false);
+        }
+        catch (ObjectDisposedException) when (Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
         try
         {
             await DisposeSlotContentsAsync(slot).ConfigureAwait(false);
@@ -250,17 +258,32 @@ public sealed class StdioUpstreamClient(
             return;
         }
 
+        var shutdownSec = Math.Clamp(options.Value.Proxy.StdioShutdownTimeoutSeconds, 1, 10);
+        var gateTimeout = TimeSpan.FromSeconds(shutdownSec);
+
         foreach (var kvp in _slots)
         {
             var slot = kvp.Value;
-            await slot.Gate.WaitAsync().ConfigureAwait(false);
+            var acquired = false;
             try
             {
+                acquired = await slot.Gate.WaitAsync(gateTimeout).ConfigureAwait(false);
+                if (!acquired)
+                {
+                    _logger.LogWarning(
+                        "Timed out waiting for stdio upstream '{Upstream}' gate during shutdown.",
+                        kvp.Key);
+                }
+
                 await DisposeSlotContentsAsync(slot).ConfigureAwait(false);
             }
             finally
             {
-                slot.Gate.Release();
+                if (acquired)
+                {
+                    slot.Gate.Release();
+                    slot.Gate.Dispose();
+                }
             }
         }
 
@@ -319,23 +342,80 @@ public sealed class StdioUpstreamClient(
                 StandardErrorLines = line => slot.StderrBuffer.AddLine(line)
             };
 
-            var transport = new StdioClientTransport(transportOptions, loggerFactory);
-            var clientOptions = new McpClientOptions
+            var transport = new OwnedClientTransport(new StdioClientTransport(transportOptions, loggerFactory));
+            var ownershipTransferred = false;
+            try
             {
-                ClientInfo = new Implementation
+                var clientOptions = new McpClientOptions
                 {
-                    Name = options.Value.Proxy.ClientName,
-                    Version = MuaraVersion.Current
+                    ClientInfo = new Implementation
+                    {
+                        Name = options.Value.Proxy.ClientName,
+                        Version = MuaraVersion.Current
+                    }
+                };
+
+                var client = await McpClient
+                    .CreateAsync(transport, clientOptions, loggerFactory, ct)
+                    .ConfigureAwait(false);
+
+                ownershipTransferred = true;
+
+                if (Volatile.Read(ref _disposed) != 0)
+                {
+                    try
+                    {
+                        await client.DisposeAsync().ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                        // Best-effort cleanup when disposed mid-handshake.
+                    }
+
+                    throw new ObjectDisposedException(nameof(StdioUpstreamClient));
                 }
-            };
 
-            var client = await McpClient
-                .CreateAsync(transport, clientOptions, loggerFactory, ct)
-                .ConfigureAwait(false);
+                slot.Client = client;
+                slot.Fingerprint = upstream.ConfigFingerprint;
 
-            slot.Client = client;
-            slot.Fingerprint = upstream.ConfigFingerprint;
-            return client;
+                // Re-check after publishing to close the race where DisposeAsync timed out on the gate
+                // and drained the slot between the pre-publish check and assignment.
+                if (Volatile.Read(ref _disposed) != 0)
+                {
+                    var leaked = slot.TakeClient();
+                    if (leaked is not null)
+                    {
+                        try
+                        {
+                            await leaked.DisposeAsync().ConfigureAwait(false);
+                        }
+                        catch
+                        {
+                            // Best-effort cleanup; if TakeClient returned null, DisposeAsync already owns disposal.
+                        }
+                    }
+
+                    throw new ObjectDisposedException(nameof(StdioUpstreamClient));
+                }
+
+                return client;
+            }
+            catch
+            {
+                if (!ownershipTransferred)
+                {
+                    try
+                    {
+                        await transport.DisposeConnectedAsync().ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                        // Preserve original startup/cancellation failure after best-effort transport cleanup.
+                    }
+                }
+
+                throw;
+            }
         }
         finally
         {
@@ -398,9 +478,7 @@ public sealed class StdioUpstreamClient(
 
     private static async Task DisposeSlotContentsAsync(SessionSlot slot)
     {
-        var client = slot.Client;
-        slot.Client = null;
-        slot.Fingerprint = null;
+        var client = slot.TakeClient();
 
         if (client is not null)
         {
@@ -459,10 +537,45 @@ public sealed class StdioUpstreamClient(
 
     private sealed class SessionSlot(StdioStderrRingBuffer stderrBuffer)
     {
+        private McpClient? _client;
+
         public SemaphoreSlim Gate { get; } = new(1, 1);
-        public McpClient? Client { get; set; }
+        public McpClient? Client
+        {
+            get => Volatile.Read(ref _client);
+            set => Volatile.Write(ref _client, value);
+        }
         public string? Fingerprint { get; set; }
         public StdioStderrRingBuffer StderrBuffer { get; } = stderrBuffer;
+
+        public McpClient? TakeClient()
+        {
+            Fingerprint = null;
+            return Interlocked.Exchange(ref _client, null);
+        }
+    }
+
+    private sealed class OwnedClientTransport(IClientTransport inner) : IClientTransport
+    {
+        private ITransport? _connected;
+
+        public string Name => inner.Name;
+
+        public async Task<ITransport> ConnectAsync(CancellationToken cancellationToken = default)
+        {
+            var connected = await inner.ConnectAsync(cancellationToken).ConfigureAwait(false);
+            Volatile.Write(ref _connected, connected);
+            return connected;
+        }
+
+        public async ValueTask DisposeConnectedAsync()
+        {
+            var connected = Interlocked.Exchange(ref _connected, null);
+            if (connected is not null)
+            {
+                await connected.DisposeAsync().ConfigureAwait(false);
+            }
+        }
     }
 
     private sealed class StdioPolicyException(string errorCode, string safeMessage) : Exception(errorCode)

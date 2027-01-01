@@ -43,23 +43,7 @@ await using (app)
     var dbContextFactory = app.Services.GetRequiredService<Microsoft.EntityFrameworkCore.IDbContextFactory<MuaraDbContext>>();
     await OAuthClientBootstrap.EnsureDefaultClientAsync(dbContextFactory).ConfigureAwait(false);
 
-    // Warm catalog non-blocking once server starts; UpstreamHealthProbeService handles recurring probes.
-    var catalogAggregator = app.Services.GetRequiredService<IToolCatalogAggregator>();
-    app.Lifetime.ApplicationStarted.Register(() =>
-    {
-        _ = Task.Run(async () =>
-        {
-            try
-            {
-                await catalogAggregator.RefreshAllAsync(app.Lifetime.ApplicationStopping).ConfigureAwait(false);
-            }
-            catch
-            {
-                // Best-effort initial warm-up; errors are surfaced per-upstream via circuit breaker.
-            }
-        });
-    });
-
+    // UpstreamHealthProbeService owns the single initial non-blocking catalog warm-up and recurring probes.
     await app.RunAsync().ConfigureAwait(false);
 }
 

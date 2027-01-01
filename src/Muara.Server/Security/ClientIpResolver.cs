@@ -47,7 +47,9 @@ public static class ClientIpResolver
     /// Configures ASP.NET Core right-to-left <see cref="ForwardedHeadersOptions"/> restricted to loopback proxies
     /// with a strict <c>ForwardLimit = 2</c>. Uses .NET 10 <c>KnownIPNetworks</c> (non-obsolete).
     /// </summary>
-    public static void ConfigureForwardedHeaders(ForwardedHeadersOptions options)
+    public static void ConfigureForwardedHeaders(
+        ForwardedHeadersOptions options,
+        IReadOnlyList<string>? trustedProxyNetworks = null)
     {
         ArgumentNullException.ThrowIfNull(options);
 
@@ -59,6 +61,18 @@ public static class ClientIpResolver
         options.KnownIPNetworks.Clear();
         options.KnownIPNetworks.Add(System.Net.IPNetwork.Parse("127.0.0.0/8"));
         options.KnownIPNetworks.Add(System.Net.IPNetwork.Parse("::1/128"));
+
+        if (trustedProxyNetworks is { Count: > 0 })
+        {
+            foreach (var raw in trustedProxyNetworks)
+            {
+                if (!string.IsNullOrWhiteSpace(raw) &&
+                    System.Net.IPNetwork.TryParse(raw.Trim(), out var network))
+                {
+                    options.KnownIPNetworks.Add(network);
+                }
+            }
+        }
     }
 
     public static bool IsDirectPeerLoopback(HttpContext context)
@@ -116,6 +130,24 @@ public static class ClientIpResolver
         return Normalize(context.Connection.RemoteIpAddress) ?? directPeerIp;
     }
 
-    public static string ResolveClientIpKey(HttpContext context, HostOptions hostOptions) =>
-        ResolveClientIp(context, hostOptions)?.ToString() ?? "unknown";
+    public static string ResolveClientIpKey(HttpContext context, HostOptions hostOptions)
+    {
+        var ip = ResolveClientIp(context, hostOptions);
+        if (ip is null)
+        {
+            return "unknown";
+        }
+
+        if (ip.AddressFamily == AddressFamily.InterNetworkV6 && !IPAddress.IsLoopback(ip))
+        {
+            Span<byte> bytes = stackalloc byte[16];
+            if (ip.TryWriteBytes(bytes, out var written) && written == 16)
+            {
+                bytes[8..].Clear();
+                return $"{new IPAddress(bytes)}/64";
+            }
+        }
+
+        return ip.ToString();
+    }
 }

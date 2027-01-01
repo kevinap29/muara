@@ -15,6 +15,8 @@ namespace Muara.Server.Services;
 /// </summary>
 public sealed class McpSessionRegistry : IDisposable
 {
+    private static readonly TimeSpan PerSessionNotificationTimeout = TimeSpan.FromSeconds(5);
+
     private readonly ConcurrentDictionary<string, TrackedSession> _sessions = new(StringComparer.Ordinal);
     private readonly IDbContextFactory<MuaraDbContext> _dbContextFactory;
     private readonly IToolCatalogAggregator _catalogAggregator;
@@ -35,10 +37,6 @@ public sealed class McpSessionRegistry : IDisposable
 
     public int ActiveSessionCount => _sessions.Count;
 
-    /// <summary>
-    /// Validates that an existing session is not reused across profiles, and lazily binds
-    /// <paramref name="server"/> to <paramref name="profileSlug"/> if not yet tracked.
-    /// </summary>
     /// <summary>
     /// Pre-binds a newly created <c>Mcp-Session-Id</c> (for example from an <c>initialize</c> response)
     /// to <paramref name="profileSlug"/> before the first <c>tools/list</c> or <c>tools/call</c> arrives.
@@ -136,7 +134,13 @@ public sealed class McpSessionRegistry : IDisposable
             return true;
         }
 
-        return string.Equals(existing.ProfileSlug, profileSlug, StringComparison.Ordinal);
+        if (!string.Equals(existing.ProfileSlug, profileSlug, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        existing.LastSeenUtc = DateTimeOffset.UtcNow;
+        return true;
     }
 
     public void Unregister(string sessionId)
@@ -243,37 +247,56 @@ public sealed class McpSessionRegistry : IDisposable
 
     private async Task SendToolListChangedAsync(IReadOnlyList<TrackedSession> targets, CancellationToken ct)
     {
+        if (targets.Count == 0 || ct.IsCancellationRequested)
+        {
+            return;
+        }
+
+        var tasks = new List<Task>(targets.Count);
         foreach (var session in targets)
         {
-            if (ct.IsCancellationRequested)
-            {
-                return;
-            }
-
             var server = session.Server;
             if (server is null)
             {
                 continue;
             }
 
-            try
-            {
-                await server
-                    .SendNotificationAsync(NotificationMethods.ToolListChangedNotification, ct)
-                    .ConfigureAwait(false);
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
-            {
-                return;
-            }
-            catch (Exception ex)
-            {
-                _logger.LogDebug(
-                    "Removing unreachable session '{SessionId}' after notification failure ({ExceptionType}).",
-                    session.SessionId,
-                    ex.GetType().Name);
-                _sessions.TryRemove(session.SessionId, out _);
-            }
+            tasks.Add(SendSingleNotificationAsync(session, server, ct));
+        }
+
+        if (tasks.Count > 0)
+        {
+            await Task.WhenAll(tasks).ConfigureAwait(false);
+        }
+    }
+
+    private async Task SendSingleNotificationAsync(TrackedSession session, McpServer server, CancellationToken ct)
+    {
+        if (ct.IsCancellationRequested)
+        {
+            return;
+        }
+
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeoutCts.CancelAfter(PerSessionNotificationTimeout);
+
+        try
+        {
+            await server
+                .SendNotificationAsync(NotificationMethods.ToolListChangedNotification, timeoutCts.Token)
+                .ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            // Caller/host shutting down.
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(
+                "Removing unreachable session '{SessionId}' after notification failure ({ExceptionType}).",
+                session.SessionId,
+                ex.GetType().Name);
+            _sessions.TryRemove(session.SessionId, out _);
         }
     }
 
@@ -296,9 +319,15 @@ public sealed class McpSessionRegistry : IDisposable
         McpServer? server,
         DateTimeOffset lastSeenUtc)
     {
+        private long _lastSeenTicks = lastSeenUtc.UtcTicks;
+
         public string SessionId { get; } = sessionId;
         public string ProfileSlug { get; } = profileSlug;
         public McpServer? Server { get; set; } = server;
-        public DateTimeOffset LastSeenUtc { get; set; } = lastSeenUtc;
+        public DateTimeOffset LastSeenUtc
+        {
+            get => new(Interlocked.Read(ref _lastSeenTicks), TimeSpan.Zero);
+            set => Interlocked.Exchange(ref _lastSeenTicks, value.UtcTicks);
+        }
     }
 }

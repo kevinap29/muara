@@ -29,6 +29,7 @@ public sealed class HostOptions
         "localhost",
         "[::1]"
     ];
+    public List<string> TrustedProxyNetworks { get; set; } = [];
 }
 
 public sealed class SecurityOptions
@@ -39,6 +40,7 @@ public sealed class SecurityOptions
     public bool AllowStdioUpstreams { get; set; }
     public List<string> AllowedStdioCommands { get; set; } = [];
     public List<string> AllowedStdioWorkingDirs { get; set; } = [];
+    public bool AllowLivePayloadCapture { get; set; } = true;
 }
 
 public sealed class ProxyOptions

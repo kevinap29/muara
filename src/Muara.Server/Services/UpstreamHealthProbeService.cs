@@ -23,8 +23,8 @@ public sealed class UpstreamHealthProbeService(
 {
     private const int PruneBatchSize = 500;
     private static readonly TimeSpan PruneInterval = TimeSpan.FromHours(1);
-    private static readonly TimeSpan SessionIdleTimeout = TimeSpan.FromMinutes(30);
     private static readonly TimeSpan AuthCodeRetention = TimeSpan.FromDays(1);
+    private static readonly TimeSpan OAuthTokenRetention = TimeSpan.FromDays(1);
     private static readonly TimeSpan AdminSessionRetention = TimeSpan.FromDays(7);
     private static readonly TimeSpan AuditLogRetention = TimeSpan.FromDays(30);
 
@@ -75,7 +75,7 @@ public sealed class UpstreamHealthProbeService(
     {
         try
         {
-            sessionRegistry.EvictIdleSessions(SessionIdleTimeout);
+            sessionRegistry.EvictIdleSessions(ServerConstants.DefaultSessionIdleTimeout);
             await catalogAggregator.RefreshAllAsync(ct).ConfigureAwait(false);
             eventBroadcaster.Publish("upstream_health", new
             {
@@ -104,6 +104,7 @@ public sealed class UpstreamHealthProbeService(
         try
         {
             var authCodeCutoff = nowUtc - AuthCodeRetention;
+            var oauthTokenCutoff = nowUtc - OAuthTokenRetention;
             var sessionCutoff = nowUtc - AdminSessionRetention;
             var auditCutoff = nowUtc - AuditLogRetention;
 
@@ -183,6 +184,46 @@ public sealed class UpstreamHealthProbeService(
             {
                 await db.OAuthClients
                     .Where(c => c.IsDynamic && expiredDynamicClientIds.Contains(c.ClientId))
+                    .ExecuteDeleteAsync(ct)
+                    .ConfigureAwait(false);
+            }
+
+            // Prune expired or revoked oauth_tokens for ALL clients (including static clients) past retention.
+            var revokedTokenHashes = (await db.OAuthTokens
+                    .AsNoTracking()
+                    .Where(t => t.RevokedUtc != null)
+                    .OrderBy(t => t.RevokedUtc)
+                    .Take(PruneBatchSize)
+                    .Select(t => new { t.TokenHash, t.RevokedUtc })
+                    .ToListAsync(ct)
+                    .ConfigureAwait(false))
+                .Where(t => t.RevokedUtc is not null && IsOlderThan(t.RevokedUtc, oauthTokenCutoff))
+                .Select(t => t.TokenHash)
+                .ToList();
+
+            if (revokedTokenHashes.Count > 0)
+            {
+                await db.OAuthTokens
+                    .Where(t => t.RevokedUtc != null && revokedTokenHashes.Contains(t.TokenHash))
+                    .ExecuteDeleteAsync(ct)
+                    .ConfigureAwait(false);
+            }
+
+            var expiredTokenHashes = (await db.OAuthTokens
+                    .AsNoTracking()
+                    .OrderBy(t => t.ExpiresUtc)
+                    .Take(PruneBatchSize)
+                    .Select(t => new { t.TokenHash, t.ExpiresUtc })
+                    .ToListAsync(ct)
+                    .ConfigureAwait(false))
+                .Where(t => IsOlderThan(t.ExpiresUtc, oauthTokenCutoff))
+                .Select(t => t.TokenHash)
+                .ToList();
+
+            if (expiredTokenHashes.Count > 0)
+            {
+                await db.OAuthTokens
+                    .Where(t => expiredTokenHashes.Contains(t.TokenHash))
                     .ExecuteDeleteAsync(ct)
                     .ConfigureAwait(false);
             }

@@ -3,7 +3,7 @@
   import Copy from '@lucide/svelte/icons/copy';
   import KeyRound from '@lucide/svelte/icons/key-round';
   import ShieldAlert from '@lucide/svelte/icons/shield-alert';
-  import type { Attachment } from 'svelte/attachments';
+  import { modalLifecycle } from '../helpers/dialog';
   import { copyToClipboard } from '../helpers/format';
   import type { SecretRevealState } from '../types';
 
@@ -19,9 +19,10 @@
   let resetPrimaryTimer: number | null = null;
   let resetSecondaryTimer: number | null = null;
 
-  const modalLifecycle: Attachment<HTMLDialogElement> = (dialog) => {
-    if (!dialog.open) {
-      dialog.showModal();
+  $effect(() => {
+    if (!secret) {
+      copiedPrimary = false;
+      copiedSecondary = false;
     }
     return () => {
       if (resetPrimaryTimer !== null) {
@@ -32,13 +33,8 @@
         window.clearTimeout(resetSecondaryTimer);
         resetSecondaryTimer = null;
       }
-      copiedPrimary = false;
-      copiedSecondary = false;
-      if (dialog.open) {
-        dialog.close();
-      }
     };
-  };
+  });
 
   function handleClose(): void {
     copiedPrimary = false;

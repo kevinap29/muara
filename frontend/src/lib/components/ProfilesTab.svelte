@@ -6,9 +6,17 @@
   import Plus from '@lucide/svelte/icons/plus';
   import Trash2 from '@lucide/svelte/icons/trash-2';
   import X from '@lucide/svelte/icons/x';
-  import type { Attachment } from 'svelte/attachments';
   import { api } from '../api';
-  import { copyToClipboard, extractErrorMessage, isReservedSlug, isValidSlug } from '../helpers/format';
+  import { PROFILE_UPSTREAM_CHIP_CAP } from '../constants';
+  import { modalLifecycle } from '../helpers/dialog';
+  import {
+    copyToClipboard,
+    extractErrorMessage,
+    extractFieldErrors,
+    isReservedSlug,
+    isValidSlug,
+    pluralize
+  } from '../helpers/format';
   import { buildEndpointUrl } from '../helpers/snippets';
   import { consoleStore } from '../state/console.svelte';
   import type { ProfileDto } from '../types';
@@ -18,6 +26,7 @@
   let editingProfile = $state.raw<ProfileDto | null>(null);
   let saving = $state(false);
   let formError = $state<string | null>(null);
+  let fieldErrors = $state.raw<Record<string, string>>({});
 
   let formSlug = $state('');
   let formDisplayName = $state('');
@@ -26,20 +35,10 @@
 
   let deleteTarget = $state.raw<ProfileDto | null>(null);
   let deleting = $state(false);
+  let expandedProfileSlugs = $state<Record<string, boolean>>({});
 
   let copiedPathId = $state<string | null>(null);
   let copiedTimer: number | null = null;
-
-  const modalLifecycle: Attachment<HTMLDialogElement> = (dialog) => {
-    if (!dialog.open) {
-      dialog.showModal();
-    }
-    return () => {
-      if (dialog.open) {
-        dialog.close();
-      }
-    };
-  };
 
   $effect(() => {
     return () => {
@@ -57,6 +56,7 @@
     formDescription = '';
     formUpstreamSlugs = [];
     formError = null;
+    fieldErrors = {};
     modalOpen = true;
   }
 
@@ -67,6 +67,7 @@
     formDescription = profile.description ?? '';
     formUpstreamSlugs = [...profile.upstreamSlugs];
     formError = null;
+    fieldErrors = {};
     modalOpen = true;
   }
 
@@ -74,6 +75,7 @@
     if (saving) return;
     modalOpen = false;
     formError = null;
+    fieldErrors = {};
   }
 
   function toggleUpstreamSelection(slug: string): void {
@@ -84,11 +86,28 @@
     }
   }
 
+  function toggleExpanded(slug: string): void {
+    expandedProfileSlugs = {
+      ...expandedProfileSlugs,
+      [slug]: !expandedProfileSlugs[slug]
+    };
+  }
+
   const profileEntries = $derived(
-    consoleStore.profiles.map((profile) => ({
-      profile,
-      fullUrl: getFullEndpointUrl(profile)
-    }))
+    consoleStore.profiles.map((profile) => {
+      const isExpanded = Boolean(expandedProfileSlugs[profile.slug]);
+      const hiddenCount = Math.max(0, profile.upstreamSlugs.length - PROFILE_UPSTREAM_CHIP_CAP);
+      const visibleSlugs = isExpanded
+        ? profile.upstreamSlugs
+        : profile.upstreamSlugs.slice(0, PROFILE_UPSTREAM_CHIP_CAP);
+      return {
+        profile,
+        fullUrl: getFullEndpointUrl(profile),
+        isExpanded,
+        hiddenCount,
+        visibleSlugs
+      };
+    })
   );
 
   function getFullEndpointUrl(profile: ProfileDto): string {
@@ -114,25 +133,33 @@
     event.preventDefault();
     if (saving) return;
 
+    const errors: Record<string, string> = {};
+    let firstMessage: string | null = null;
+    const setErr = (field: string, msg: string) => {
+      errors[field] = msg;
+      if (!firstMessage) firstMessage = msg;
+    };
+
     const slug = formSlug.trim();
     if (!editingProfile) {
       if (isReservedSlug(slug)) {
-        formError = `Slug "${slug}" is reserved. Choose a different profile slug.`;
-        return;
-      }
-      if (!isValidSlug(slug)) {
-        formError =
-          'Slug must be 1–64 lowercase alphanumeric characters, "-" or "_", starting with a letter or digit.';
-        return;
+        setErr('slug', `Slug "${slug}" is reserved. Choose a different profile slug.`);
+      } else if (!isValidSlug(slug)) {
+        setErr(
+          'slug',
+          'Slug must be 1–64 lowercase alphanumeric characters, "-" or "_", starting with a letter or digit.'
+        );
       }
     }
     if (!formDisplayName.trim()) {
-      formError = 'Display name is required.';
-      return;
+      setErr('displayname', 'Display name is required.');
     }
 
+    fieldErrors = errors;
+    formError = firstMessage;
+    if (firstMessage) return;
+
     saving = true;
-    formError = null;
     const payload = {
       slug,
       displayName: formDisplayName.trim(),
@@ -145,12 +172,15 @@
         ? await api.updateProfile(editingProfile.slug, payload)
         : await api.createProfile(payload);
       modalOpen = false;
+      fieldErrors = {};
+      formError = null;
       await consoleStore.refreshProfilesAndOverview();
       consoleStore.pushToast(
         'success',
         editingProfile ? `Updated profile "${saved.slug}".` : `Created profile "${saved.slug}".`
       );
     } catch (err) {
+      fieldErrors = extractFieldErrors(err);
       formError = extractErrorMessage(err);
     } finally {
       saving = false;
@@ -199,77 +229,114 @@
       No virtual profiles found.
     </div>
   {:else}
-    <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
-      {#each profileEntries as { profile, fullUrl } (profile.id)}
-        <article class="flex flex-col rounded-lg border border-line bg-surface p-4">
-          <div class="flex items-start justify-between gap-3">
-            <div class="min-w-0">
-              <div class="flex flex-wrap items-center gap-2">
-                <Layers class="h-4 w-4 shrink-0 text-accent-bright" />
-                <h2 class="truncate text-sm font-semibold text-ink">{profile.displayName}</h2>
-                {#if profile.isDefault}
-                  <span class="font-mono text-[11px] font-medium text-accent-bright">default</span>
+    <div
+      class={[
+        'grid gap-4',
+        consoleStore.profiles.length === 1 ? 'max-w-2xl grid-cols-1' : 'grid-cols-1 lg:grid-cols-2'
+      ]}
+    >
+      {#each profileEntries as { profile, fullUrl, isExpanded, hiddenCount, visibleSlugs } (profile.id)}
+        <article class="flex flex-col justify-between gap-4 rounded-xl border border-line bg-surface p-5">
+          <div class="space-y-3">
+            <div class="flex items-start justify-between gap-3">
+              <div class="min-w-0 space-y-1">
+                <div class="flex flex-wrap items-center gap-2">
+                  <Layers class="h-4 w-4 shrink-0 text-accent-bright" />
+                  <h2 class="truncate text-sm font-semibold text-ink">{profile.displayName}</h2>
+                  {#if profile.isDefault}
+                    <span
+                      class="rounded-full border border-accent/30 bg-accent/15 px-2 py-0.5 font-mono text-[10px] font-medium text-accent-bright"
+                    >
+                      default
+                    </span>
+                  {:else}
+                    <span
+                      class="rounded-full border border-line bg-surface-elevated px-2 py-0.5 font-mono text-[10px] font-medium text-ink-muted"
+                    >
+                      /{profile.slug}
+                    </span>
+                  {/if}
+                </div>
+                {#if profile.description}
+                  <p class="line-clamp-2 text-xs leading-relaxed text-ink-muted" title={profile.description}>
+                    {profile.description}
+                  </p>
                 {/if}
               </div>
-              <p class="mt-0.5 font-mono text-xs text-ink-dim">{profile.slug}</p>
+              <span
+                class="shrink-0 rounded-md border border-line bg-surface-elevated px-2.5 py-1 font-mono text-xs text-ink tabular-nums"
+              >
+                {pluralize(profile.activeToolCount, 'tool')}
+              </span>
             </div>
-            <div class="shrink-0 text-right">
-              <p class="font-mono text-base font-semibold text-ink tabular-nums">
-                {profile.activeToolCount}
-              </p>
-              <p class="text-[11px] text-ink-dim">tools</p>
+
+            <div class="flex items-center justify-between gap-2 rounded-lg border border-line bg-canvas px-3 py-2">
+              <code
+                class="min-w-0 flex-1 truncate font-mono text-xs text-accent-bright"
+                title={fullUrl}
+              >
+                {fullUrl}
+              </code>
+              <button
+                type="button"
+                onclick={() => copyEndpoint(profile)}
+                aria-label={`Copy endpoint URL for ${profile.slug}`}
+                class="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded border border-line px-2 py-1 text-[11px] font-medium text-ink-muted transition-colors hover:bg-surface-elevated hover:text-ink"
+              >
+                {#if copiedPathId === profile.id}
+                  <Check class="h-3 w-3 text-emerald-400" />
+                  Copied
+                {:else}
+                  <Copy class="h-3 w-3" />
+                  Copy
+                {/if}
+              </button>
             </div>
-          </div>
 
-          {#if profile.description}
-            <p class="mt-2.5 text-xs leading-relaxed text-ink-muted">{profile.description}</p>
-          {/if}
-
-          <div class="mt-3 flex items-center gap-2 rounded-md border border-line bg-canvas px-3 py-1.5">
-            <code
-              class="min-w-0 flex-1 truncate font-mono text-xs text-accent-bright"
-              title={fullUrl}
-            >
-              {fullUrl}
-            </code>
-            <button
-              type="button"
-              onclick={() => copyEndpoint(profile)}
-              aria-label={`Copy endpoint URL for ${profile.slug}`}
-              class="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium text-ink-muted hover:bg-surface-elevated hover:text-ink"
-            >
-              {#if copiedPathId === profile.id}
-                <Check class="h-3 w-3 text-emerald-400" />
-                Copied
-              {:else}
-                <Copy class="h-3 w-3" />
-                Copy
-              {/if}
-            </button>
-          </div>
-
-          <div class="mt-3 flex-1">
-            {#if profile.upstreamSlugs.length === 0}
-              <p class="text-xs text-ink-dim">Upstreams: none attached</p>
-            {:else}
-              <div class="flex flex-wrap items-center gap-1.5">
-                <span class="mr-0.5 text-xs font-medium text-ink-dim">
-                  Upstreams ({profile.upstreamSlugs.length}):
-                </span>
-                {#each profile.upstreamSlugs as upSlug (upSlug)}
-                  <span class="rounded border border-line bg-canvas px-1.5 py-0.5 font-mono text-[11px] text-ink-muted">
-                    {upSlug}
-                  </span>
-                {/each}
+            <div class="space-y-2">
+              <div class="flex items-center justify-between text-[11px] text-ink-dim">
+                <span>Attached upstreams ({profile.upstreamSlugs.length})</span>
+                {#if isExpanded && hiddenCount > 0}
+                  <button
+                    type="button"
+                    aria-expanded={isExpanded}
+                    onclick={() => toggleExpanded(profile.slug)}
+                    class="cursor-pointer font-medium text-accent-bright hover:underline"
+                  >
+                    Show less
+                  </button>
+                {/if}
               </div>
-            {/if}
+
+              {#if profile.upstreamSlugs.length === 0}
+                <p class="text-xs text-ink-dim">None attached yet.</p>
+              {:else}
+                <div class="flex flex-wrap items-center gap-1.5">
+                  {#each visibleSlugs as upSlug (upSlug)}
+                    <span class="rounded-md border border-line bg-surface-elevated px-2 py-0.5 font-mono text-[11px] text-ink-muted">
+                      {upSlug}
+                    </span>
+                  {/each}
+                  {#if !isExpanded && hiddenCount > 0}
+                    <button
+                      type="button"
+                      aria-expanded={isExpanded}
+                      onclick={() => toggleExpanded(profile.slug)}
+                      class="cursor-pointer rounded-md border border-accent/25 bg-accent/10 px-2 py-0.5 font-mono text-[11px] text-accent-bright transition-colors hover:bg-accent/20"
+                    >
+                      +{hiddenCount} more
+                    </button>
+                  {/if}
+                </div>
+              {/if}
+            </div>
           </div>
 
-          <div class="mt-4 flex items-center justify-end gap-2 border-t border-line pt-3">
+          <div class="flex items-center justify-end gap-2 border-t border-line pt-3">
             <button
               type="button"
               onclick={() => openEditModal(profile)}
-              class="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-line bg-canvas px-3 py-1.5 text-xs font-medium text-ink hover:border-line-strong"
+              class="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-line bg-canvas px-3 py-1.5 text-xs font-medium text-ink transition-colors hover:border-line-strong"
             >
               <Pencil class="h-3.5 w-3.5" />
               Edit
@@ -281,7 +348,7 @@
               onclick={() => {
                 if (!profile.isDefault) deleteTarget = profile;
               }}
-              class="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-line bg-canvas px-3 py-1.5 text-xs font-medium text-ink-muted hover:border-rose-500/50 hover:text-rose-400 disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:border-line disabled:hover:text-ink-muted"
+              class="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-line bg-canvas px-3 py-1.5 text-xs font-medium text-ink-muted transition-colors hover:border-rose-500/50 hover:text-rose-400 disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:border-line disabled:hover:text-ink-muted"
             >
               <Trash2 class="h-3.5 w-3.5" />
               Delete
@@ -320,7 +387,7 @@
       </button>
     </div>
 
-    <form onsubmit={handleSubmit} class="space-y-4 px-6 py-5">
+    <form novalidate onsubmit={handleSubmit} class="space-y-4 px-6 py-5">
       {#if formError}
         <div
           role="alert"
@@ -339,10 +406,14 @@
             bind:value={formSlug}
             disabled={editingProfile !== null}
             placeholder="engineering"
-            required
-            class="mt-1.5 w-full rounded-lg border border-line bg-canvas px-3 py-2 font-mono text-sm text-ink placeholder:text-ink-dim focus:border-accent focus:outline-none disabled:opacity-60"
+            aria-invalid={Boolean(fieldErrors.slug)}
+            class="mt-1.5 w-full rounded-lg border border-line bg-canvas px-3 py-2 font-mono text-sm text-ink placeholder:text-ink-dim focus:border-accent disabled:opacity-60"
           />
-          <p class="mt-1 text-[11px] text-ink-dim">Avoid reserved: sse, message</p>
+          {#if fieldErrors.slug}
+            <p class="mt-1 text-[11px] text-rose-300">{fieldErrors.slug}</p>
+          {:else}
+            <p class="mt-1 text-[11px] text-ink-dim">Avoid reserved: sse, message</p>
+          {/if}
         </div>
 
         <div>
@@ -352,9 +423,12 @@
             type="text"
             bind:value={formDisplayName}
             placeholder="Engineering Team"
-            required
-            class="mt-1.5 w-full rounded-lg border border-line bg-canvas px-3 py-2 text-sm text-ink placeholder:text-ink-dim focus:border-accent focus:outline-none"
+            aria-invalid={Boolean(fieldErrors.displayname)}
+            class="mt-1.5 w-full rounded-lg border border-line bg-canvas px-3 py-2 text-sm text-ink placeholder:text-ink-dim focus:border-accent"
           />
+          {#if fieldErrors.displayname}
+            <p class="mt-1 text-[11px] text-rose-300">{fieldErrors.displayname}</p>
+          {/if}
         </div>
       </div>
 
@@ -365,7 +439,7 @@
           rows="2"
           bind:value={formDescription}
           placeholder="Optional notes about clients or scope..."
-          class="mt-1.5 w-full rounded-lg border border-line bg-canvas px-3 py-2 text-sm text-ink placeholder:text-ink-dim focus:border-accent focus:outline-none"
+          class="mt-1.5 w-full rounded-lg border border-line bg-canvas px-3 py-2 text-sm text-ink placeholder:text-ink-dim focus:border-accent"
         ></textarea>
       </div>
 
@@ -390,7 +464,7 @@
                   <span class="font-mono text-[11px] text-ink-dim">{up.slug}</span>
                 </span>
                 <span class="shrink-0 font-mono text-[11px] text-ink-dim tabular-nums">
-                  {up.discoveredToolCount} tools
+                  {pluralize(up.discoveredToolCount, 'tool')}
                 </span>
               </label>
             {/each}

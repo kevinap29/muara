@@ -6,7 +6,7 @@ Muara is a self-hosted, single-binary, zero-IdP MCP gateway built on **.NET 10**
 
 ---
 
-## Features (`v0.2.2`)
+## Features (`v0.2.3`)
 
 - **Dual-Port Isolation**
   - Public `:8200`: explicit default-deny allowlist serving `/mcp`, single-segment `/mcp/{profile}`, `/.well-known/*`, `/oauth/*`, and `/healthz` only (hard `404` on `/`, `/assets/*`, `/dashboard`, `/admin/*`, encoded separators, and unknown paths).
@@ -92,7 +92,7 @@ CLI commands:
 - `muara serve` (default) — start dual-port gateway (requires `Muara__Security__OwnerPassphraseHash`).
 - `muara --stdio [--profile <slug>]` — run local stdio gateway mode (zero Kestrel ports, no `OwnerPassphraseHash` required, logs on `stderr` only).
 - `muara hash-passphrase` — generate PBKDF2-HMAC-SHA256 hash (`>= 12` chars; exits before touching `/data`).
-- `muara --version` — print version (`0.2.2`).
+- `muara --version` — print version (`0.2.3`).
 
 ### Connecting an MCP Client
 
@@ -119,6 +119,7 @@ Use `/mcp/{profile}` (for example `/mcp/ide`) to expose a scoped Virtual Profile
 - **`v0.2.0` (Released):** SQLite DB-first migration `v2` (`002_v020_dcr_and_stdio.sql`), opt-in RFC 7591 Dynamic Client Registration (`POST /oauth/register`), `muara --stdio [--profile <slug>]` local gateway mode, isolated `stdio` upstreams (`InheritEnvironmentVariables = false`, allowlist, redacted stderr ring buffer), `GET /admin/api/capabilities`, Dashboard UI updates, and 96 passing xUnit tests.
 - **`v0.2.1` (Released):** Tool Inspector (`GET /admin/api/upstreams/{idOrSlug}/tools` + modal), `ProfilesTab` full endpoint URLs, live `oauth_clients_changed` SSE sync, Operator-Grade UI de-slop, `.github/workflows/release.yml` (`linux-x64` + `linux-arm64` + `SHA256SUMS.txt`), native `systemd` VPS guide, and 100 passing xUnit tests.
 - **`v0.2.2` (Released):** Chromium OAuth 2.1 `form-action` fix (`200 OK` zero-JS HTML redirect trampoline + strict `GET` `form-action 'self'`), out-of-the-box Gemini Web / Claude Web / ChatGPT-Codex Web / loopback redirect presets, quiet default EF Core SQL logging, cross-OS release artifacts (`linux-x64`, `linux-arm64`, `osx-arm64`, `win-x64`), multi-arch GHCR `docker-release` job, and 103 passing xUnit tests.
+- **`v0.2.3` (Released):** Audit attribution (`upstream_slug`/`transport_type` on all tool calls), `GET /mcp/{profile?}` SSE anti-buffering + `: ok\n\n` keepalive behind Cloudflare, `OwnedClientTransport` subprocess cleanup & bounded dispose, `McpSessionRegistry` `LastSeenUtc` + concurrent fan-out, delete-vs-discovery race guard, IPv6 `/64` rate-limit bucketing + `TrustedProxyNetworks`, static `oauth_tokens` pruning, opt-in RAM-only Live Payload Inspector (`64` / `4 KB`, redacted, default `OFF`), `DELETE`/`PUT` PAT & OAuth clients, CI NuGet vuln JSON fail-gate, enriched `Overview` + 3-ribbon Confluence M favicon + `Antigravity` snippet preset + `Pause`/`Play` icon parity + modular Svelte 5 UI polish, and 112 passing xUnit tests.
 
 ## Documentation
 

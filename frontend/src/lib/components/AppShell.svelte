@@ -10,6 +10,7 @@
   import Server from '@lucide/svelte/icons/server';
   import X from '@lucide/svelte/icons/x';
   import type { Snippet } from 'svelte';
+  import type { Attachment } from 'svelte/attachments';
   import { consoleStore } from '../state/console.svelte';
   import type { TabId } from '../types';
   import BrandLogo from './BrandLogo.svelte';
@@ -20,6 +21,34 @@
 
   let { children }: Props = $props();
   let mobileMenuOpen = $state(false);
+  let lastFocusedBeforeDrawer: HTMLElement | null = null;
+
+  const drawerLifecycle: Attachment<HTMLDivElement> = (node) => {
+    const closeBtn = node.querySelector<HTMLElement>('[data-drawer-close]');
+    closeBtn?.focus();
+    const handleKeydown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        closeMobileDrawer();
+      }
+    };
+    window.addEventListener('keydown', handleKeydown);
+    return () => {
+      window.removeEventListener('keydown', handleKeydown);
+      lastFocusedBeforeDrawer?.focus();
+      lastFocusedBeforeDrawer = null;
+    };
+  };
+
+  function openMobileDrawer(): void {
+    lastFocusedBeforeDrawer =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    mobileMenuOpen = true;
+  }
+
+  function closeMobileDrawer(): void {
+    mobileMenuOpen = false;
+  }
 
   const navItems: ReadonlyArray<{ id: TabId; label: string; description: string }> = [
     { id: 'overview', label: 'Overview', description: 'Health & gateway metrics' },
@@ -48,7 +77,7 @@
 
   function selectTab(tab: TabId): void {
     consoleStore.setTab(tab);
-    mobileMenuOpen = false;
+    closeMobileDrawer();
   }
 </script>
 
@@ -72,9 +101,8 @@
       <BrandLogo />
       <button
         type="button"
-        onclick={() => {
-          mobileMenuOpen = false;
-        }}
+        data-drawer-close
+        onclick={closeMobileDrawer}
         aria-label="Close navigation menu"
         class="rounded-lg p-1.5 text-ink-muted hover:bg-surface-elevated hover:text-ink lg:hidden"
       >
@@ -148,13 +176,18 @@
   </aside>
 
   {#if mobileMenuOpen}
-    <div class="fixed inset-0 z-50 flex lg:hidden">
+    <div
+      {@attach drawerLifecycle}
+      role="dialog"
+      aria-modal="true"
+      aria-label="Navigation menu"
+      tabindex="-1"
+      class="fixed inset-0 z-50 flex lg:hidden"
+    >
       <button
         type="button"
         aria-label="Dismiss navigation drawer"
-        onclick={() => {
-          mobileMenuOpen = false;
-        }}
+        onclick={closeMobileDrawer}
         class="fixed inset-0 bg-black/70 backdrop-blur-xs"
       ></button>
       <aside class="relative z-10 h-full w-64 border-r border-line bg-surface shadow-2xl">
@@ -168,10 +201,9 @@
       <div class="flex min-w-0 items-center gap-3">
         <button
           type="button"
-          onclick={() => {
-            mobileMenuOpen = true;
-          }}
+          onclick={openMobileDrawer}
           aria-label="Open navigation menu"
+          aria-expanded={mobileMenuOpen}
           class="rounded-lg border border-line bg-surface p-2 text-ink-muted hover:text-ink lg:hidden"
         >
           <Menu class="h-4 w-4" />
@@ -199,7 +231,7 @@
           class="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-line bg-surface px-3 py-1.5 text-xs font-medium text-ink transition-colors hover:border-accent/50 hover:text-accent-bright disabled:cursor-not-allowed disabled:opacity-50"
         >
           <RefreshCw class={['h-3.5 w-3.5', consoleStore.refreshingAll && 'animate-spin']} />
-          <span class="hidden sm:inline">Refresh All</span>
+          <span class="hidden sm:inline">Refresh Upstreams</span>
         </button>
       </div>
     </header>
