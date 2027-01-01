@@ -21,6 +21,7 @@ public static class ServerServiceCollectionExtensions
         services.AddSingleton<DcrRateLimiter>();
         services.AddSingleton<AdminEventBroadcaster>();
         services.AddSingleton<IAuditLogWriter, AuditLogWriter>();
+        services.AddSingleton<LiveAuditPayloadBuffer>();
         services.AddSingleton<McpSessionRegistry>();
         services.AddHostedService<UpstreamHealthProbeService>();
 
@@ -29,11 +30,14 @@ public static class ServerServiceCollectionExtensions
         services.AddTransient<IRequestHandler<CreatePatCommand, Result<CreatePatResult>>, CreatePatHandler>();
         services.AddTransient<IRequestHandler<ListPatsQuery, Result<IReadOnlyList<PatDto>>>, ListPatsHandler>();
         services.AddTransient<IRequestHandler<RevokePatCommand, Result>, RevokePatHandler>();
+        services.AddTransient<IRequestHandler<DeletePatCommand, Result>, DeletePatHandler>();
 
         services.AddTransient<IRequestHandler<CreateOAuthClientCommand, Result<CreateOAuthClientResult>>, CreateOAuthClientHandler>();
         services.AddTransient<IRequestHandler<ListOAuthClientsQuery, Result<IReadOnlyList<OAuthClientDto>>>, ListOAuthClientsHandler>();
+        services.AddTransient<IRequestHandler<UpdateOAuthClientCommand, Result<OAuthClientDto>>, UpdateOAuthClientHandler>();
         services.AddTransient<IRequestHandler<RotateOAuthClientSecretCommand, Result<RotateOAuthClientSecretResult>>, RotateOAuthClientSecretHandler>();
         services.AddTransient<IRequestHandler<RevokeOAuthClientCommand, Result>, RevokeOAuthClientHandler>();
+        services.AddTransient<IRequestHandler<DeleteOAuthClientCommand, Result>, DeleteOAuthClientHandler>();
 
         services.AddTransient<IRequestHandler<AdminLoginCommand, Result<AdminLoginResult>>, AdminLoginHandler>();
         services.AddTransient<IRequestHandler<AdminLogoutCommand, Result>, AdminLogoutHandler>();

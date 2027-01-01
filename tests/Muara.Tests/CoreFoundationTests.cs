@@ -492,6 +492,16 @@ public sealed class CoreFoundationTests : IDisposable
             CancellationToken ct = default) =>
             Task.FromResult(new ModelContextProtocol.Protocol.CallToolResult { IsError = true });
 
+        public Task<ToolCallExecution> CallToolWithMetadataAsync(
+            string profileSlug,
+            string publicToolName,
+            IReadOnlyDictionary<string, System.Text.Json.JsonElement>? arguments,
+            CancellationToken ct = default) =>
+            Task.FromResult(new ToolCallExecution(
+                new ModelContextProtocol.Protocol.CallToolResult { IsError = true },
+                UpstreamSlug: null,
+                TransportType: null));
+
         public int GetDiscoveredToolCount(string upstreamSlug) =>
             toolCounts.TryGetValue(upstreamSlug, out var count) ? count : 0;
 

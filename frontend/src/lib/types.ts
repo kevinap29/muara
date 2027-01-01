@@ -19,6 +19,22 @@ export interface ApiErrorPayload {
   validationErrors?: Record<string, string[]> | null;
 }
 
+export interface Telemetry24hDto {
+  totalCalls: number;
+  allowCalls: number;
+  denyCalls: number;
+  errorCalls: number;
+  avgDurationMs: number;
+  p95DurationMs: number;
+  truncated: boolean;
+}
+
+export interface UpstreamStats24hDto {
+  calls: number;
+  avgDurationMs: number;
+  lastDurationMs: number;
+}
+
 export interface OverviewDto {
   version: string;
   uptimeSeconds: number;
@@ -33,9 +49,13 @@ export interface OverviewDto {
   profilesCount: number;
   activePatsCount: number;
   activeOAuthClientsCount: number;
+  unconfiguredOAuthClientsCount?: number;
+  expiringCredentialsCount?: number;
   totalTools: number;
   allowPrivateNetworkUpstreams: boolean;
   activeSessionsCount?: number;
+  telemetry24h?: Telemetry24hDto;
+  upstreamStats24h?: Record<string, UpstreamStats24hDto>;
 }
 
 export interface CapabilitiesDto {
@@ -101,6 +121,8 @@ export interface UpstreamToolDto {
   inputSchemaJson: string | null;
   inputSchemaTruncated: boolean;
   readOnlyHint: boolean | null;
+  destructiveHint?: boolean | null;
+  openWorldHint?: boolean | null;
 }
 
 export interface UpstreamToolsResponseDto {
@@ -182,6 +204,12 @@ export interface CreateOAuthClientRequest {
   confidential: boolean;
 }
 
+export interface UpdateOAuthClientRequest {
+  clientName: string;
+  redirectUris: string[];
+  allowedProfileSlug: string | null;
+}
+
 export interface CreateOAuthClientResult {
   client: OAuthClientDto;
   clientSecret: string | null;
@@ -211,6 +239,37 @@ export interface AuditFilter {
   upstreamSlug: string;
   profileSlug: string;
   decision: string;
+}
+
+export interface LiveAuditCaptureStatusDto {
+  allowedByConfig: boolean;
+  enabled: boolean;
+  expiresUtc: string | null;
+  bufferedCount: number;
+  maxEntries: number;
+  maxBytesPerField: number;
+}
+
+export interface SetAuditCaptureRequest {
+  enabled: boolean;
+  durationMinutes?: number;
+}
+
+export interface LiveAuditPayloadDto {
+  requestId: string;
+  timestampUtc: string;
+  upstreamSlug: string | null;
+  transportType: TransportType | null;
+  toolName: string;
+  decision: string;
+  errorCode: string | null;
+  durationMs: number;
+  argsJson: string;
+  argsBytes: number;
+  argsTruncated: boolean;
+  resultJson: string;
+  resultBytes: number;
+  resultTruncated: boolean;
 }
 
 export interface AdminEventEnvelope<T = unknown> {

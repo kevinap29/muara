@@ -42,6 +42,11 @@
   let triggerEl: HTMLButtonElement | null = null;
 
   const listboxId = $derived(`${id}-listbox`);
+  const optionId = (index: number): string => `${id}-opt-${index}`;
+
+  function scrollActiveOptionIntoView(index: number): void {
+    document.getElementById(optionId(index))?.scrollIntoView({ block: 'nearest' });
+  }
 
   const clearDebounce = (): void => {
     if (debounceTimer !== null) {
@@ -101,6 +106,9 @@
   }
 
   const normalizedOptions = $derived.by(() => filterOptions(debouncedQuery));
+  const activeOptionId = $derived(
+    open && normalizedOptions[activeIndex] ? optionId(activeIndex) : undefined
+  );
 
   const selectedLabel = $derived.by(() => {
     if (!value) return allowEmpty ? emptyLabel : '';
@@ -150,6 +158,7 @@
       event.preventDefault();
       if (normalizedOptions.length > 0) {
         activeIndex = (activeIndex + 1) % normalizedOptions.length;
+        scrollActiveOptionIntoView(activeIndex);
       }
       return;
     }
@@ -158,6 +167,7 @@
       event.preventDefault();
       if (normalizedOptions.length > 0) {
         activeIndex = (activeIndex - 1 + normalizedOptions.length) % normalizedOptions.length;
+        scrollActiveOptionIntoView(activeIndex);
       }
       return;
     }
@@ -193,6 +203,7 @@
       aria-haspopup="listbox"
       aria-expanded={open}
       aria-controls={listboxId}
+      aria-activedescendant={activeOptionId}
       aria-label={ariaLabel}
       {disabled}
       onclick={toggleOpen}
@@ -240,7 +251,9 @@
           onkeydown={handleKeydown}
           placeholder="Filter options..."
           aria-label="Filter options"
-          class="w-full bg-transparent text-xs text-ink placeholder:text-ink-dim focus:outline-none"
+          aria-controls={listboxId}
+          aria-activedescendant={activeOptionId}
+          class="w-full rounded bg-transparent px-1 py-0.5 text-xs text-ink placeholder:text-ink-dim"
         />
       </div>
       <ul
@@ -253,6 +266,7 @@
         {:else}
           {#each normalizedOptions as opt, index (opt.value || '__empty__')}
             <li
+              id={optionId(index)}
               role="option"
               aria-selected={value === opt.value}
               onclick={() => selectValue(opt.value)}

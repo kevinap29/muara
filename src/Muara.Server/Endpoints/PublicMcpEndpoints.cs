@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text.Json;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
@@ -204,6 +205,32 @@ public static class PublicMcpEndpoints
                 profileSlug,
                 context.TraceIdentifier);
 
+            if (HttpMethods.IsGet(context.Request.Method))
+            {
+                context.Response.OnStarting(static state =>
+                {
+                    var httpContext = (HttpContext)state;
+                    if (IsEventStreamResponse(httpContext.Response))
+                    {
+                        httpContext.Response.Headers["X-Accel-Buffering"] = "no";
+                        httpContext.Response.Headers.CacheControl = "no-cache, no-transform";
+                        httpContext.Features.Get<IHttpResponseBodyFeature>()?.DisableBuffering();
+                    }
+
+                    return Task.CompletedTask;
+                }, context);
+
+                var originalBodyFeature = context.Features.Get<IHttpResponseBodyFeature>();
+                if (originalBodyFeature is not null)
+                {
+                    // SDK 1.4.2 flushes 200 text/event-stream headers on GET /mcp without initial body bytes,
+                    // which stalls reverse proxies (e.g., Cloudflare Tunnel). Emit a single SSE comment strictly
+                    // after StartAsync commits a 200 text/event-stream response, before any events are written.
+                    context.Features.Set<IHttpResponseBodyFeature>(
+                        new SseKeepaliveResponseBodyFeature(originalBodyFeature, context));
+                }
+            }
+
             await next(context).ConfigureAwait(false);
 
             if (HttpMethods.IsDelete(context.Request.Method))
@@ -292,11 +319,11 @@ public static class PublicMcpEndpoints
             ? null
             : (IReadOnlyDictionary<string, JsonElement>)request.Params.Arguments;
 
-        var dbContextFactory = services.GetService<IDbContextFactory<MuaraDbContext>>();
+        var payloadBuffer = services.GetService<LiveAuditPayloadBuffer>();
         return await McpToolAuditHelper.InvokeAndAuditAsync(
             aggregator,
             auditLogWriter,
-            dbContextFactory,
+            payloadBuffer,
             authContext?.RequestId ?? httpContext?.TraceIdentifier ?? Guid.NewGuid().ToString("N"),
             authContext?.ActorType ?? ServerConstants.ActorTypes.Anonymous,
             profileSlug,
@@ -337,6 +364,178 @@ public static class PublicMcpEndpoints
         }
 
         return false;
+    }
+
+    private static readonly ReadOnlyMemory<byte> SseKeepaliveFrame = ": ok\n\n"u8.ToArray();
+
+    private static bool IsEventStreamResponse(HttpResponse response) =>
+        response.StatusCode == StatusCodes.Status200OK &&
+        response.ContentType?.StartsWith("text/event-stream", StringComparison.OrdinalIgnoreCase) == true;
+
+    private sealed class SseKeepaliveResponseBodyFeature(
+        IHttpResponseBodyFeature inner,
+        HttpContext httpContext) : IHttpResponseBodyFeature
+    {
+        private int _keepaliveSent;
+        private int _hasBodyBytes;
+        private KeepaliveStream? _stream;
+        private KeepalivePipeWriter? _writer;
+
+        public Stream Stream => _stream ??= new KeepaliveStream(this, inner.Stream);
+        public System.IO.Pipelines.PipeWriter Writer => _writer ??= new KeepalivePipeWriter(this, inner.Writer);
+
+        public void DisableBuffering() => inner.DisableBuffering();
+
+        public async Task StartAsync(CancellationToken cancellationToken = default)
+        {
+            await inner.StartAsync(cancellationToken).ConfigureAwait(false);
+            await TryWriteKeepaliveViaWriterAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        public Task SendFileAsync(string path, long offset, long? count, CancellationToken cancellationToken = default) =>
+            inner.SendFileAsync(path, offset, count, cancellationToken);
+
+        public Task CompleteAsync() => inner.CompleteAsync();
+
+        private bool ShouldEmitKeepalive() =>
+            Volatile.Read(ref _hasBodyBytes) == 0 &&
+            httpContext.Response.HasStarted &&
+            IsEventStreamResponse(httpContext.Response) &&
+            Interlocked.Exchange(ref _keepaliveSent, 1) == 0;
+
+        private async Task TryWriteKeepaliveViaStreamAsync(CancellationToken ct)
+        {
+            if (!ShouldEmitKeepalive())
+            {
+                return;
+            }
+
+            inner.DisableBuffering();
+            await inner.Stream.WriteAsync(SseKeepaliveFrame, ct).ConfigureAwait(false);
+            await inner.Stream.FlushAsync(ct).ConfigureAwait(false);
+        }
+
+        private async Task TryWriteKeepaliveViaWriterAsync(CancellationToken ct)
+        {
+            if (!ShouldEmitKeepalive())
+            {
+                return;
+            }
+
+            inner.DisableBuffering();
+            await inner.Writer.WriteAsync(SseKeepaliveFrame, ct).ConfigureAwait(false);
+            await inner.Writer.FlushAsync(ct).ConfigureAwait(false);
+        }
+
+        private sealed class KeepaliveStream(
+            SseKeepaliveResponseBodyFeature owner,
+            Stream innerStream) : Stream
+        {
+            public override bool CanRead => innerStream.CanRead;
+            public override bool CanSeek => innerStream.CanSeek;
+            public override bool CanWrite => innerStream.CanWrite;
+            public override long Length => innerStream.Length;
+            public override long Position
+            {
+                get => innerStream.Position;
+                set => innerStream.Position = value;
+            }
+
+            public override void Flush() => innerStream.Flush();
+
+            public override async Task FlushAsync(CancellationToken cancellationToken)
+            {
+                await innerStream.FlushAsync(cancellationToken).ConfigureAwait(false);
+                await owner.TryWriteKeepaliveViaStreamAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            public override void Write(byte[] buffer, int offset, int count)
+            {
+                if (count > 0)
+                {
+                    Volatile.Write(ref owner._hasBodyBytes, 1);
+                }
+
+                innerStream.Write(buffer, offset, count);
+            }
+
+            public override void Write(ReadOnlySpan<byte> buffer)
+            {
+                if (!buffer.IsEmpty)
+                {
+                    Volatile.Write(ref owner._hasBodyBytes, 1);
+                }
+
+                innerStream.Write(buffer);
+            }
+
+            public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+            {
+                if (count > 0)
+                {
+                    Volatile.Write(ref owner._hasBodyBytes, 1);
+                }
+
+                return innerStream.WriteAsync(buffer, offset, count, cancellationToken);
+            }
+
+            public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+            {
+                if (!buffer.IsEmpty)
+                {
+                    Volatile.Write(ref owner._hasBodyBytes, 1);
+                }
+
+                return innerStream.WriteAsync(buffer, cancellationToken);
+            }
+
+            public override int Read(byte[] buffer, int offset, int count) => innerStream.Read(buffer, offset, count);
+            public override long Seek(long offset, SeekOrigin origin) => innerStream.Seek(offset, origin);
+            public override void SetLength(long value) => innerStream.SetLength(value);
+        }
+
+        private sealed class KeepalivePipeWriter(
+            SseKeepaliveResponseBodyFeature owner,
+            System.IO.Pipelines.PipeWriter innerWriter) : System.IO.Pipelines.PipeWriter
+        {
+            public override bool CanGetUnflushedBytes => innerWriter.CanGetUnflushedBytes;
+            public override long UnflushedBytes => innerWriter.UnflushedBytes;
+
+            public override void Advance(int bytes)
+            {
+                if (bytes > 0)
+                {
+                    Volatile.Write(ref owner._hasBodyBytes, 1);
+                }
+
+                innerWriter.Advance(bytes);
+            }
+
+            public override Memory<byte> GetMemory(int sizeHint = 0) => innerWriter.GetMemory(sizeHint);
+            public override Span<byte> GetSpan(int sizeHint = 0) => innerWriter.GetSpan(sizeHint);
+            public override void CancelPendingFlush() => innerWriter.CancelPendingFlush();
+            public override void Complete(Exception? exception = null) => innerWriter.Complete(exception);
+            public override ValueTask CompleteAsync(Exception? exception = null) => innerWriter.CompleteAsync(exception);
+
+            public override async ValueTask<System.IO.Pipelines.FlushResult> FlushAsync(CancellationToken cancellationToken = default)
+            {
+                var result = await innerWriter.FlushAsync(cancellationToken).ConfigureAwait(false);
+                await owner.TryWriteKeepaliveViaWriterAsync(cancellationToken).ConfigureAwait(false);
+                return result;
+            }
+
+            public override ValueTask<System.IO.Pipelines.FlushResult> WriteAsync(
+                ReadOnlyMemory<byte> source,
+                CancellationToken cancellationToken = default)
+            {
+                if (!source.IsEmpty)
+                {
+                    Volatile.Write(ref owner._hasBodyBytes, 1);
+                }
+
+                return innerWriter.WriteAsync(source, cancellationToken);
+            }
+        }
     }
 
     private static Task WriteUnauthorizedAsync(HttpContext context, string resourceMetadataUrl)

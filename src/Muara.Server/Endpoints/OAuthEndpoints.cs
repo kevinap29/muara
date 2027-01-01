@@ -784,7 +784,11 @@ public static class OAuthEndpoints
         var clientAuth = TryExtractClientCredentials(context.Request, form);
         if (!clientAuth.Success)
         {
-            rateLimiter.RecordFailure(ipKey);
+            if (RecordFailureAndCheckLimit(rateLimiter, ipKey, context) is { } limited)
+            {
+                return limited;
+            }
+
             return OAuthError(clientAuth.StatusCode, clientAuth.ErrorCode!, clientAuth.ErrorDescription!);
         }
 
@@ -796,7 +800,11 @@ public static class OAuthEndpoints
 
         if (client is null || IsClientExpired(client, DateTimeOffset.UtcNow) || !ValidateClientAuthentication(client, clientAuth))
         {
-            rateLimiter.RecordFailure(ipKey);
+            if (RecordFailureAndCheckLimit(rateLimiter, ipKey, context) is { } limited)
+            {
+                return limited;
+            }
+
             context.Response.Headers.WWWAuthenticate = "Basic realm=\"muara\"";
             return OAuthError(StatusCodes.Status401Unauthorized, "invalid_client", "Client authentication failed.");
         }
@@ -823,6 +831,7 @@ public static class OAuthEndpoints
         if (string.Equals(grantType, "refresh_token", StringComparison.Ordinal))
         {
             return await HandleRefreshTokenGrantAsync(
+                context,
                 db,
                 client,
                 form,
@@ -872,20 +881,32 @@ public static class OAuthEndpoints
             !string.Equals(authCode.RedirectUri, redirectUri, StringComparison.Ordinal) ||
             !string.Equals(authCode.CodeChallengeMethod, "S256", StringComparison.Ordinal))
         {
-            rateLimiter.RecordFailure(ipKey);
+            if (RecordFailureAndCheckLimit(rateLimiter, ipKey, context) is { } limited)
+            {
+                return limited;
+            }
+
             return OAuthError(StatusCodes.Status400BadRequest, "invalid_grant", "Authorization code is invalid or already used.");
         }
 
         if (!DateTimeOffset.TryParse(authCode.ExpiresUtc, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var expiresUtc) ||
             expiresUtc <= DateTimeOffset.UtcNow)
         {
-            rateLimiter.RecordFailure(ipKey);
+            if (RecordFailureAndCheckLimit(rateLimiter, ipKey, context) is { } limited)
+            {
+                return limited;
+            }
+
             return OAuthError(StatusCodes.Status400BadRequest, "invalid_grant", "Authorization code has expired.");
         }
 
         if (!TokenCrypto.VerifyPkceS256(codeVerifier, authCode.CodeChallenge))
         {
-            rateLimiter.RecordFailure(ipKey);
+            if (RecordFailureAndCheckLimit(rateLimiter, ipKey, context) is { } limited)
+            {
+                return limited;
+            }
+
             return OAuthError(StatusCodes.Status400BadRequest, "invalid_grant", "PKCE verification failed.");
         }
 
@@ -921,7 +942,11 @@ public static class OAuthEndpoints
 
         if (consumed == 0)
         {
-            rateLimiter.RecordFailure(ipKey);
+            if (RecordFailureAndCheckLimit(rateLimiter, ipKey, context) is { } limited)
+            {
+                return limited;
+            }
+
             return OAuthError(StatusCodes.Status400BadRequest, "invalid_grant", "Authorization code has already been consumed.");
         }
 
@@ -941,6 +966,7 @@ public static class OAuthEndpoints
     }
 
     private static async Task<IResult> HandleRefreshTokenGrantAsync(
+        HttpContext context,
         MuaraDbContext db,
         OAuthClientEntity client,
         IFormCollection form,
@@ -965,7 +991,11 @@ public static class OAuthEndpoints
 
         if (tokenRow is null || !string.Equals(tokenRow.ClientId, client.ClientId, StringComparison.Ordinal))
         {
-            rateLimiter.RecordFailure(ipKey);
+            if (RecordFailureAndCheckLimit(rateLimiter, ipKey, context) is { } limited)
+            {
+                return limited;
+            }
+
             return OAuthError(StatusCodes.Status400BadRequest, "invalid_grant", "Refresh token is invalid.");
         }
 
@@ -976,14 +1006,22 @@ public static class OAuthEndpoints
         {
             // Reuse of a rotated/revoked refresh token compromises the entire family.
             await RevokeFamilyAsync(db, tokenRow.FamilyId, nowIso, ct).ConfigureAwait(false);
-            rateLimiter.RecordFailure(ipKey);
+            if (RecordFailureAndCheckLimit(rateLimiter, ipKey, context) is { } limited)
+            {
+                return limited;
+            }
+
             return OAuthError(StatusCodes.Status400BadRequest, "invalid_grant", "Refresh token has been revoked.");
         }
 
         if (!DateTimeOffset.TryParse(tokenRow.ExpiresUtc, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var expiresUtc) ||
             expiresUtc <= now)
         {
-            rateLimiter.RecordFailure(ipKey);
+            if (RecordFailureAndCheckLimit(rateLimiter, ipKey, context) is { } limited)
+            {
+                return limited;
+            }
+
             return OAuthError(StatusCodes.Status400BadRequest, "invalid_grant", "Refresh token has expired.");
         }
 
@@ -1019,7 +1057,11 @@ public static class OAuthEndpoints
         {
             await RevokeFamilyAsync(db, tokenRow.FamilyId, nowIso, ct).ConfigureAwait(false);
             await tx.CommitAsync(ct).ConfigureAwait(false);
-            rateLimiter.RecordFailure(ipKey);
+            if (RecordFailureAndCheckLimit(rateLimiter, ipKey, context) is { } limited)
+            {
+                return limited;
+            }
+
             return OAuthError(StatusCodes.Status400BadRequest, "invalid_grant", "Refresh token has already been rotated.");
         }
 
@@ -1235,6 +1277,20 @@ public static class OAuthEndpoints
         return (accessToken, refreshToken, accessTtlMinutes * 60);
     }
 
+    private static IResult? RecordFailureAndCheckLimit(
+        AuthRateLimiter rateLimiter,
+        string ipKey,
+        HttpContext context)
+    {
+        if (rateLimiter.RecordFailure(ipKey) && rateLimiter.IsRateLimited(ipKey, out var retryNow))
+        {
+            context.Response.Headers.RetryAfter = retryNow.ToString(CultureInfo.InvariantCulture);
+            return OAuthError(StatusCodes.Status429TooManyRequests, "temporarily_unavailable", "Too many failed attempts.");
+        }
+
+        return null;
+    }
+
     private static Task<int> RevokeFamilyAsync(
         MuaraDbContext db,
         string familyId,
@@ -1276,6 +1332,21 @@ public static class OAuthEndpoints
         if (!TokenCrypto.IsValidPkceCodeChallenge(req.CodeChallenge))
         {
             return AuthorizeValidationResult.Fail(StatusCodes.Status400BadRequest, "invalid_request", "Missing or invalid code_challenge.");
+        }
+
+        if (!string.IsNullOrWhiteSpace(req.Scope))
+        {
+            var scopeRaw = req.Scope.Trim();
+            if (scopeRaw.Length > MaxDcrScopeLength || ContainsControlChars(scopeRaw))
+            {
+                return AuthorizeValidationResult.Fail(StatusCodes.Status400BadRequest, "invalid_scope", "Requested scope is invalid.");
+            }
+
+            var scopeTokens = scopeRaw.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            if (scopeTokens.Any(t => !string.Equals(t, ServerConstants.DefaultOAuthScope, StringComparison.Ordinal)))
+            {
+                return AuthorizeValidationResult.Fail(StatusCodes.Status400BadRequest, "invalid_scope", "Requested scope is not supported.");
+            }
         }
 
         await using var db = await dbContextFactory.CreateDbContextAsync(ct).ConfigureAwait(false);

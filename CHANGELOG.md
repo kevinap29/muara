@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.3] - 2027-01-01
+
+### Fixed
+- **Audit Attribution on All Tool Calls (`ToolCatalogAggregator.cs`, `McpToolAuditHelper.cs`):**
+  - Added `ToolCallExecution(Result, UpstreamSlug, TransportType)` via `IToolCatalogAggregator.CallToolWithMetadataAsync` (keeping `CallToolAsync` backward-compatible), fixing `—` in `Live Audit`, broken `Upstream` filter, missing `HTTP`/`stdio` badge, and generic `oauth` labels in `Overview -> Recent Activity` while removing the redundant per-call `TryResolveTransportTypeAsync` DB query.
+- **`GET /mcp/{profile?}` SSE Anti-Buffering Behind Cloudflare (`PublicMcpEndpoints.cs`):**
+  - Added `X-Accel-Buffering: no`, `Cache-Control: no-cache, no-transform`, `IHttpResponseBodyFeature.DisableBuffering()`, and `SseKeepaliveResponseBodyFeature` emitting `: ok\n\n` strictly after `MapMcp` commits `200 text/event-stream` (`400`/`404` and `POST` untouched), unblocking native `serverUrl` clients such as Antigravity Desktop through Cloudflare Tunnel.
+- **Subprocess Cleanup & Bounded Shutdown (`StdioUpstreamClient.cs`, `UpstreamSessionPool.cs`):**
+  - Wrapped `StdioClientTransport` (which does not implement `IAsyncDisposable`) in `OwnedClientTransport` so failed/timed-out `McpClient.CreateAsync` handshakes dispose the connected subprocess transport cleanly, added bounded `WaitAsync` (`1..10s`) on `DisposeAsync`, and disposed acquired `SemaphoreSlim` gates.
+- **Session Lifecycle & Delete-vs-Discovery Race (`McpSessionRegistry.cs`, `ToolCatalogAggregator.cs`):**
+  - Refreshed `LastSeenUtc` inside `ValidateSessionProfile` on profile match, switched `SendToolListChangedAsync` to concurrent `Task.WhenAll` with a `5s` per-session timeout, extracted shared `ServerConstants.DefaultSessionIdleTimeout` (`30m`) / `DefaultMaxIdleSessionCount` (`200`), and re-verified DB existence + generation inside `_refreshGates` before updating `_discoveredTools`.
+- **OAuth & Retention Hardening (`OAuthEndpoints.cs`, `UpstreamHealthProbeService.cs`, `Program.cs`):**
+  - Checked `RecordFailureAndCheckLimit` on all `/oauth/token` failure branches (`429` + `Retry-After` on threshold crossing), validated optional `scope` in `GET /oauth/authorize` (`400 invalid_scope`), pruned expired/revoked static `oauth_tokens` past 1-day retention, and removed duplicate startup `RefreshAllAsync()`.
+
+### Added
+- **Opt-In RAM-Only Live Payload Inspector (`LiveAuditPayloadBuffer.cs`, `RedactedJsonSerializer.cs`):**
+  - Defaults `OFF` on every boot (`GET/POST/DELETE /admin/api/audit/capture`, `GET /admin/api/audit/{requestId}/payload`, strictly `:8201` Admin port + CSRF, `SecurityOptions.AllowLivePayloadCapture` kill-switch, auto-expire `1..15m`, max `64` entries / `4 KB` redacted `argsJson` & `resultJson` via shared `RedactedJsonSerializer`, zero SQLite writes).
+- **Credential Management (`PatSlices.cs`, `OAuthClientSlices.cs`, `AdminEndpoints.cs`):**
+  - Added `DELETE /admin/api/pats/{id}` and `DELETE /admin/api/oauth-clients/{clientId}` (`409 CONFLICT` on active records; `204` on revoked/expired) plus `PUT /admin/api/oauth-clients/{clientId}` (`1..20` validated redirect URIs on non-revoked static clients).
+- **Overview Telemetry, Hints, Proxy Networks & CI Fail-Gate:**
+  - Extended `GET /admin/api/overview` with `unconfiguredOAuthClientsCount`, `expiringCredentialsCount`, `telemetry24h` (bounded `5_000`-row 24h scan), and `upstreamStats24h`; redacted `tool.Name` and added `destructiveHint`/`openWorldHint` on Tool Inspector; mapped admin-only `GET /favicon.ico` (`204`); added `HostOptions.TrustedProxyNetworks` (`System.Net.IPNetwork` / `KnownIPNetworks`), IPv6 `/64` rate-limit normalization, and single-pass lock-preserving eviction in `AuthRateLimiter`.
+  - Updated `.github/workflows/ci.yml` NuGet vulnerability check to parse `--format json` and fail on top-level/transitive advisories or error `problems`.
+
+### Changed
+- **Operator Dashboard `v0.2.3` (`frontend/`):**
+  - Upgraded `BrandLogo.svelte` & inline percent-encoded SVG favicon to the 3-ribbon gradient Confluence M emblem (`#38BDF8 -> #0EA5E9 -> #0284C7`); added subtle atmospheric Obsidian dot-grid/glow on `LoginView` and `Overview`.
+  - Enriched `OverviewTab` (5-cell status strip with singularization, conditional amber alerts + `Configure` jump, 24h telemetry + SVG proportion bar, Runtime quick copy `/mcp`, Recent Activity with real upstream slugs, Upstream Health table); unified `Pause`/`Play` icon buttons (`UpstreamsTab`); single `default` badge + 6-chip cap `+N more` (`ProfilesTab`); `Delete`/`Edit`/`Unconfigured`/`Active only` (default `false`) + `Antigravity` `serverUrl` snippet preset (`AuthConnectorsTab`); `Pause stream` + Payload Capture drawer + `requestId` copy (`LiveAuditTab`); `Refresh Upstreams` header; restored `:focus-visible`, `#8e8e98` `ink-dim`, Firefox `scrollbar-color`, `location.hash` sync, `es.onerror` session probe, `console.error` in `<svelte:boundary>`, and mobile drawer `role="dialog"` + `Escape`.
+  - Extracted `dialog.ts`, `ToolInspectorDialog.svelte`, `UpstreamFormDialog.svelte`, `PatSection.svelte`, `OAuthClientsSection.svelte`, and `SnippetBuilder.svelte` (`17/17` components `svelte-autofixer` `0 issues`).
+- Bumped SemVer from `0.2.2` to `0.2.3` across code, `frontend/package*.json`, `deploy/`, `bug_report.yml`, and docs (`112/112` passing Release xUnit tests, `0` leaks).
+
 ## [0.2.2] - 2026-12-31
 
 ### Fixed

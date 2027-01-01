@@ -121,6 +121,8 @@ public sealed record ProfileDto(
     IReadOnlyList<string> UpstreamSlugs,
     int ActiveToolCount);
 
+public sealed record ToolCallExecution(CallToolResult Result, string? UpstreamSlug, string? TransportType);
+
 public interface IToolCatalogAggregator
 {
     event EventHandler<string>? CatalogChanged;
@@ -129,6 +131,11 @@ public interface IToolCatalogAggregator
     Task<UpstreamDiscoveryResult> RefreshUpstreamAsync(string upstreamSlug, CancellationToken ct = default);
     Task<Result<AggregatedProfileCatalog>> GetProfileCatalogAsync(string profileSlug, CancellationToken ct = default);
     Task<CallToolResult> CallToolAsync(
+        string profileSlug,
+        string publicToolName,
+        IReadOnlyDictionary<string, JsonElement>? arguments,
+        CancellationToken ct = default);
+    Task<ToolCallExecution> CallToolWithMetadataAsync(
         string profileSlug,
         string publicToolName,
         IReadOnlyDictionary<string, JsonElement>? arguments,

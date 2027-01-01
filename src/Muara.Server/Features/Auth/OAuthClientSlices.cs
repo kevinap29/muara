@@ -6,6 +6,7 @@ using Microsoft.Extensions.Options;
 using Muara.Core.Common;
 using Muara.Core.Data;
 using Muara.Core.Mediator;
+using Muara.Server.Endpoints;
 using Muara.Server.Security;
 
 namespace Muara.Server.Features.Auth;
@@ -32,11 +33,19 @@ public sealed record CreateOAuthClientCommand(
     string? AllowedProfileSlug = null,
     bool Confidential = false) : IRequest<Result<CreateOAuthClientResult>>;
 
+public sealed record UpdateOAuthClientCommand(
+    string ClientId,
+    string ClientName,
+    IReadOnlyList<string> RedirectUris,
+    string? AllowedProfileSlug = null) : IRequest<Result<OAuthClientDto>>;
+
 public sealed record ListOAuthClientsQuery : IRequest<Result<IReadOnlyList<OAuthClientDto>>>;
 
 public sealed record RotateOAuthClientSecretCommand(string ClientId) : IRequest<Result<RotateOAuthClientSecretResult>>;
 
 public sealed record RevokeOAuthClientCommand(string ClientId) : IRequest<Result>;
+
+public sealed record DeleteOAuthClientCommand(string ClientId) : IRequest<Result>;
 
 public sealed class CreateOAuthClientCommandValidator : AbstractValidator<CreateOAuthClientCommand>
 {
@@ -77,6 +86,39 @@ public sealed class RevokeOAuthClientCommandValidator : AbstractValidator<Revoke
     }
 }
 
+public sealed class UpdateOAuthClientCommandValidator : AbstractValidator<UpdateOAuthClientCommand>
+{
+    public UpdateOAuthClientCommandValidator()
+    {
+        RuleFor(x => x.ClientId)
+            .NotEmpty()
+            .MaximumLength(128);
+
+        RuleFor(x => x.ClientName)
+            .NotEmpty()
+            .MaximumLength(120);
+
+        RuleFor(x => x.RedirectUris)
+            .NotNull()
+            .Must(uris => uris.Count is >= 1 and <= 20)
+            .WithMessage("Provide between 1 and 20 redirect URIs.");
+
+        RuleFor(x => x.AllowedProfileSlug)
+            .MaximumLength(64)
+            .When(x => !string.IsNullOrWhiteSpace(x.AllowedProfileSlug));
+    }
+}
+
+public sealed class DeleteOAuthClientCommandValidator : AbstractValidator<DeleteOAuthClientCommand>
+{
+    public DeleteOAuthClientCommandValidator()
+    {
+        RuleFor(x => x.ClientId)
+            .NotEmpty()
+            .MaximumLength(128);
+    }
+}
+
 public sealed class CreateOAuthClientHandler(
     IDbContextFactory<MuaraDbContext> dbContextFactory,
     IOptions<MuaraOptions> options) : IRequestHandler<CreateOAuthClientCommand, Result<CreateOAuthClientResult>>
@@ -85,32 +127,15 @@ public sealed class CreateOAuthClientHandler(
         CreateOAuthClientCommand request,
         CancellationToken ct = default)
     {
-        var allowedPatterns = options.Value.Auth.AllowedRedirectUriPatterns;
-        var validatedUris = new List<string>(request.RedirectUris.Count);
-        var seen = new HashSet<string>(StringComparer.Ordinal);
-
-        foreach (var rawUri in request.RedirectUris)
+        var urisResult = OAuthClientJsonHelper.ValidateAndDeduplicateRedirectUris(
+            request.RedirectUris,
+            options.Value.Auth.AllowedRedirectUriPatterns);
+        if (urisResult.IsFailure)
         {
-            var trimmed = rawUri?.Trim() ?? string.Empty;
-            if (!RedirectUriValidator.TryValidateRedirectUri(trimmed, allowedPatterns, out _, out var validationError))
-            {
-                return Result<CreateOAuthClientResult>.Failure(
-                    MuaraConstants.ErrorCodes.ValidationFailed,
-                    validationError ?? "Redirect URI is invalid.");
-            }
-
-            if (seen.Add(trimmed))
-            {
-                validatedUris.Add(trimmed);
-            }
+            return Result<CreateOAuthClientResult>.Failure(urisResult.Error!);
         }
 
-        if (validatedUris.Count == 0)
-        {
-            return Result<CreateOAuthClientResult>.Failure(
-                MuaraConstants.ErrorCodes.ValidationFailed,
-                "At least one valid redirect URI is required.");
-        }
+        var validatedUris = urisResult.Value!;
 
         var allowedProfileSlug = string.IsNullOrWhiteSpace(request.AllowedProfileSlug)
             ? null
@@ -331,8 +356,213 @@ public sealed class RevokeOAuthClientHandler(
     }
 }
 
+public sealed class UpdateOAuthClientHandler(
+    IDbContextFactory<MuaraDbContext> dbContextFactory,
+    IOptions<MuaraOptions> options) : IRequestHandler<UpdateOAuthClientCommand, Result<OAuthClientDto>>
+{
+    public async Task<Result<OAuthClientDto>> HandleAsync(
+        UpdateOAuthClientCommand request,
+        CancellationToken ct = default)
+    {
+        var urisResult = OAuthClientJsonHelper.ValidateAndDeduplicateRedirectUris(
+            request.RedirectUris,
+            options.Value.Auth.AllowedRedirectUriPatterns);
+        if (urisResult.IsFailure)
+        {
+            return Result<OAuthClientDto>.Failure(urisResult.Error!);
+        }
+
+        var validatedUris = urisResult.Value!;
+        var allowedProfileSlug = string.IsNullOrWhiteSpace(request.AllowedProfileSlug)
+            ? null
+            : request.AllowedProfileSlug.Trim();
+        var clientName = request.ClientName.Trim();
+
+        await using var db = await dbContextFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
+        var existing = await db.OAuthClients
+            .AsNoTracking()
+            .Where(c => c.ClientId == request.ClientId)
+            .Select(c => new
+            {
+                c.ClientId,
+                HasClientSecret = c.ClientSecretHash != null,
+                c.IsDynamic,
+                c.TokenEndpointAuthMethod,
+                c.ExpiresUtc,
+                c.CreatedUtc,
+                c.RevokedUtc
+            })
+            .FirstOrDefaultAsync(ct)
+            .ConfigureAwait(false);
+
+        if (existing is null)
+        {
+            return Result<OAuthClientDto>.Failure(
+                MuaraConstants.ErrorCodes.NotFound,
+                $"OAuth client '{request.ClientId}' was not found.");
+        }
+
+        if (existing.RevokedUtc is not null)
+        {
+            return Result<OAuthClientDto>.Failure(
+                MuaraConstants.ErrorCodes.Conflict,
+                $"OAuth client '{request.ClientId}' is revoked.");
+        }
+
+        if (existing.IsDynamic)
+        {
+            return Result<OAuthClientDto>.Failure(
+                MuaraConstants.ErrorCodes.Conflict,
+                "Dynamic OAuth clients cannot be modified.");
+        }
+
+        if (allowedProfileSlug is not null)
+        {
+            var profileExists = await db.Profiles
+                .AsNoTracking()
+                .AnyAsync(p => p.Slug == allowedProfileSlug, ct)
+                .ConfigureAwait(false);
+
+            if (!profileExists)
+            {
+                return Result<OAuthClientDto>.Failure(
+                    MuaraConstants.ErrorCodes.ProfileNotFound,
+                    $"Profile '{allowedProfileSlug}' was not found.");
+            }
+        }
+
+        var redirectUrisJson = JsonSerializer.Serialize(validatedUris);
+        var updated = await db.OAuthClients
+            .Where(c => c.ClientId == request.ClientId && c.RevokedUtc == null && !c.IsDynamic)
+            .ExecuteUpdateAsync(
+                setters => setters
+                    .SetProperty(c => c.ClientName, clientName)
+                    .SetProperty(c => c.RedirectUrisJson, redirectUrisJson)
+                    .SetProperty(c => c.AllowedProfileSlug, allowedProfileSlug),
+                ct)
+            .ConfigureAwait(false);
+
+        if (updated == 0)
+        {
+            return Result<OAuthClientDto>.Failure(
+                MuaraConstants.ErrorCodes.Conflict,
+                $"OAuth client '{request.ClientId}' could not be updated.");
+        }
+
+        var createdUtc = DateTimeOffset.TryParse(
+            existing.CreatedUtc,
+            CultureInfo.InvariantCulture,
+            DateTimeStyles.RoundtripKind,
+            out var parsedCreated)
+            ? parsedCreated.ToUniversalTime()
+            : DateTimeOffset.UnixEpoch;
+
+        DateTimeOffset? expiresUtc = DateTimeOffset.TryParse(
+            existing.ExpiresUtc,
+            CultureInfo.InvariantCulture,
+            DateTimeStyles.RoundtripKind,
+            out var parsedExpires)
+            ? parsedExpires.ToUniversalTime()
+            : null;
+
+        return Result<OAuthClientDto>.Success(new OAuthClientDto(
+            existing.ClientId,
+            clientName,
+            existing.HasClientSecret,
+            validatedUris,
+            allowedProfileSlug,
+            createdUtc,
+            RevokedUtc: null,
+            existing.IsDynamic,
+            existing.TokenEndpointAuthMethod,
+            expiresUtc));
+    }
+}
+
+public sealed class DeleteOAuthClientHandler(
+    IDbContextFactory<MuaraDbContext> dbContextFactory) : IRequestHandler<DeleteOAuthClientCommand, Result>
+{
+    public async Task<Result> HandleAsync(DeleteOAuthClientCommand request, CancellationToken ct = default)
+    {
+        await using var db = await dbContextFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
+        var existing = await db.OAuthClients
+            .AsNoTracking()
+            .Where(c => c.ClientId == request.ClientId)
+            .Select(c => new { c.ClientId, c.RevokedUtc, c.IsDynamic, c.ExpiresUtc })
+            .FirstOrDefaultAsync(ct)
+            .ConfigureAwait(false);
+
+        if (existing is null)
+        {
+            return Result.Failure(
+                MuaraConstants.ErrorCodes.NotFound,
+                $"OAuth client '{request.ClientId}' was not found.");
+        }
+
+        var nowUtc = DateTimeOffset.UtcNow;
+        var canDelete = existing.RevokedUtc is not null ||
+                        (existing.IsDynamic && OAuthEndpoints.IsExpiredUtc(existing.ExpiresUtc, nowUtc));
+        if (!canDelete)
+        {
+            return Result.Failure(
+                MuaraConstants.ErrorCodes.Conflict,
+                "Active OAuth clients must be revoked or expired before deletion.");
+        }
+
+        var deleted = await db.OAuthClients
+            .Where(c => c.ClientId == request.ClientId &&
+                        c.RevokedUtc == existing.RevokedUtc &&
+                        c.IsDynamic == existing.IsDynamic &&
+                        c.ExpiresUtc == existing.ExpiresUtc)
+            .ExecuteDeleteAsync(ct)
+            .ConfigureAwait(false);
+
+        if (deleted == 0)
+        {
+            return Result.Failure(
+                MuaraConstants.ErrorCodes.NotFound,
+                $"OAuth client '{request.ClientId}' was not found.");
+        }
+
+        return Result.Success();
+    }
+}
+
 public static class OAuthClientJsonHelper
 {
+    public static Result<IReadOnlyList<string>> ValidateAndDeduplicateRedirectUris(
+        IReadOnlyList<string> redirectUris,
+        IReadOnlyList<string> allowedPatterns)
+    {
+        var validatedUris = new List<string>(redirectUris.Count);
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+
+        foreach (var rawUri in redirectUris)
+        {
+            var trimmed = rawUri?.Trim() ?? string.Empty;
+            if (!RedirectUriValidator.TryValidateRedirectUri(trimmed, allowedPatterns, out _, out var validationError))
+            {
+                return Result<IReadOnlyList<string>>.Failure(
+                    MuaraConstants.ErrorCodes.ValidationFailed,
+                    validationError ?? "Redirect URI is invalid.");
+            }
+
+            if (seen.Add(trimmed))
+            {
+                validatedUris.Add(trimmed);
+            }
+        }
+
+        if (validatedUris.Count == 0)
+        {
+            return Result<IReadOnlyList<string>>.Failure(
+                MuaraConstants.ErrorCodes.ValidationFailed,
+                "At least one valid redirect URI is required.");
+        }
+
+        return Result<IReadOnlyList<string>>.Success(validatedUris);
+    }
+
     public static IReadOnlyList<string> DeserializeRedirectUris(string? json)
     {
         if (string.IsNullOrWhiteSpace(json))

@@ -32,6 +32,8 @@ public static partial class ServerConstants
     public const int AuditSummaryMaxLength = 1024;
     public const int MaxToolSchemaBytes = 16 * 1024;
     public const int MinHealthProbeIntervalSeconds = 5;
+    public static readonly TimeSpan DefaultSessionIdleTimeout = TimeSpan.FromMinutes(30);
+    public const int DefaultMaxIdleSessionCount = 200;
 
     public static readonly IReadOnlySet<string> ReservedProfileSlugs = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
     {

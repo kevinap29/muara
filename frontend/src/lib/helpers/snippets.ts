@@ -1,4 +1,4 @@
-export type ClientSnippetFormat = 'standard' | 'vscode' | 'stdio';
+export type ClientSnippetFormat = 'standard' | 'antigravity' | 'vscode' | 'stdio';
 
 export function buildEndpointUrl(
   publicBaseUrl: string | null | undefined,
@@ -28,6 +28,23 @@ export function buildClientConfigSnippet(
           [safeName]: {
             command: 'muara',
             args
+          }
+        }
+      },
+      null,
+      2
+    );
+  }
+
+  if (format === 'antigravity') {
+    return JSON.stringify(
+      {
+        mcpServers: {
+          [safeName]: {
+            serverUrl: serverUrl,
+            headers: {
+              Authorization: 'Bearer <YOUR_PAT>'
+            }
           }
         }
       },

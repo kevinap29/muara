@@ -23,6 +23,7 @@
   });
 
   function reportBoundaryError(err: unknown): void {
+    console.error(err);
     const label = err instanceof Error ? err.message : 'Unexpected UI error';
     consoleStore.pushToast('error', `Panel error caught: ${label}`);
   }
@@ -61,7 +62,7 @@
 {/snippet}
 
 {#if consoleStore.authState === 'checking'}
-  <main class="flex min-h-screen flex-col items-center justify-center gap-4 bg-canvas px-4">
+  <main class="muara-ambient-glow flex min-h-screen flex-col items-center justify-center gap-4 bg-canvas px-4">
     <BrandLogo size="lg" />
     <p class="text-xs text-ink-dim">Checking operator session...</p>
   </main>

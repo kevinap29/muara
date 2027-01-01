@@ -1,11 +1,14 @@
 import { api, ApiError, configureApiHandlers } from '../api';
 import {
   AUDIT_PAGE_SIZE,
+  DEFAULT_CAPTURE_DURATION_MIN,
   MAX_AUDIT_ITEMS,
+  RELATIVE_TIME_TICK_MS,
   SSE_BACKOFF_MS,
   SSE_ENDPOINT,
   SSE_OAUTH_CLIENTS_REFRESH_DEBOUNCE_MS,
-  SSE_REFRESH_DEBOUNCE_MS
+  SSE_REFRESH_DEBOUNCE_MS,
+  TAB_IDS
 } from '../constants';
 import { extractErrorMessage } from '../helpers/format';
 import type {
@@ -14,6 +17,7 @@ import type {
   AuditLogDto,
   AuthGateState,
   CapabilitiesDto,
+  LiveAuditCaptureStatusDto,
   OAuthClientDto,
   OverviewDto,
   PatDto,
@@ -25,6 +29,12 @@ import type {
   UpstreamDto
 } from '../types';
 
+function readTabFromHash(): TabId | null {
+  if (typeof window === 'undefined') return null;
+  const raw = window.location.hash.replace(/^#/, '').trim().toLowerCase();
+  return TAB_IDS.includes(raw) ? (raw as TabId) : null;
+}
+
 export class ConsoleStore {
   authState = $state<AuthGateState>('checking');
   csrfNonce = $state('');
@@ -34,7 +44,8 @@ export class ConsoleStore {
   loginError = $state<string | null>(null);
   loginRetryAfterSec = $state(0);
 
-  activeTab = $state<TabId>('overview');
+  activeTab = $state<TabId>(readTabFromHash() ?? 'overview');
+  relativeTimeTick = $state(0);
 
   overview = $state.raw<OverviewDto | null>(null);
   capabilities = $state.raw<CapabilitiesDto | null>(null);
@@ -43,6 +54,12 @@ export class ConsoleStore {
   pats = $state.raw<PatDto[]>([]);
   oauthClients = $state.raw<OAuthClientDto[]>([]);
   auditLogs = $state.raw<AuditLogDto[]>([]);
+  auditCapture = $state.raw<LiveAuditCaptureStatusDto | null>(null);
+  auditCaptureBusy = $state(false);
+  auditCaptureClearSeq = $state(0);
+  pausedAuditStream = $state(false);
+  pendingAuditEntries = $state.raw<AuditLogDto[]>([]);
+  pendingEditOAuthClientId = $state<string | null>(null);
 
   auditFilter = $state<AuditFilter>({
     upstreamSlug: '',
@@ -69,6 +86,9 @@ export class ConsoleStore {
   private profileRefreshTimer: number | null = null;
   private oauthClientsRefreshTimer: number | null = null;
   private loginRetryTimer: number | null = null;
+  private relativeTickTimer: number | null = null;
+  private hashChangeHandler: (() => void) | null = null;
+  private sessionProbeInFlight = false;
   private toastSeq = 0;
   private toastTimers = new Map<number, number>();
   private auditIdSet: Record<string, true> = Object.create(null) as Record<string, true>;
@@ -92,6 +112,12 @@ export class ConsoleStore {
 
   bootstrap = async (): Promise<void> => {
     this.disposed = false;
+    this.ensureHashListener();
+    this.ensureRelativeTimeTicker();
+    const hashTab = readTabFromHash();
+    if (hashTab) {
+      this.activeTab = hashTab;
+    }
     this.bootstrapAbort?.abort();
     const controller = new AbortController();
     this.bootstrapAbort = controller;
@@ -174,6 +200,23 @@ export class ConsoleStore {
 
   setTab = (tab: TabId): void => {
     this.activeTab = tab;
+    if (typeof window !== 'undefined') {
+      const targetHash = `#${tab}`;
+      if (window.location.hash !== targetHash) {
+        window.history.replaceState(null, '', targetHash);
+      }
+    }
+  };
+
+  openOAuthClientEditor = (clientId: string): void => {
+    this.pendingEditOAuthClientId = clientId;
+    this.setTab('auth');
+  };
+
+  consumePendingEditOAuthClientId = (): string | null => {
+    const next = this.pendingEditOAuthClientId;
+    this.pendingEditOAuthClientId = null;
+    return next;
   };
 
   loadAllData = async (): Promise<void> => {
@@ -184,17 +227,24 @@ export class ConsoleStore {
         if (err instanceof ApiError && err.status === 401) throw err;
         return null;
       });
-      const [overview, upstreams, profiles, pats, oauthClients, capabilities] = await Promise.all([
-        api.getOverview(),
-        api.listUpstreams(),
-        api.listProfiles(),
-        api.listPats(),
-        api.listOAuthClients(),
-        capabilitiesPromise
-      ]);
+      const capturePromise = api.getAuditCaptureStatus().catch((err) => {
+        if (err instanceof ApiError && err.status === 401) throw err;
+        return null;
+      });
+      const [overview, upstreams, profiles, pats, oauthClients, capabilities, auditCapture] =
+        await Promise.all([
+          api.getOverview(),
+          api.listUpstreams(),
+          api.listProfiles(),
+          api.listPats(),
+          api.listOAuthClients(),
+          capabilitiesPromise,
+          capturePromise
+        ]);
       if (this.authState !== 'authenticated') return;
       this.overview = overview;
       this.capabilities = capabilities;
+      this.auditCapture = auditCapture;
       this.upstreams = upstreams;
       this.profiles = profiles;
       this.pats = pats;
@@ -278,8 +328,84 @@ export class ConsoleStore {
     }
   };
 
+  loadAuditCapture = async (): Promise<void> => {
+    if (this.authState !== 'authenticated') return;
+    try {
+      const status = await api.getAuditCaptureStatus();
+      if (this.authState === 'authenticated') {
+        this.auditCapture = status;
+      }
+    } catch {
+      // Preserve last status on transient error.
+    }
+  };
+
+  setAuditCapture = async (
+    enabled: boolean,
+    durationMinutes = DEFAULT_CAPTURE_DURATION_MIN
+  ): Promise<boolean> => {
+    if (this.auditCaptureBusy || this.authState !== 'authenticated') return false;
+    this.auditCaptureBusy = true;
+    try {
+      const status = await api.setAuditCapture(
+        enabled ? { enabled: true, durationMinutes } : { enabled: false }
+      );
+      this.auditCapture = status;
+      this.pushToast(
+        enabled ? 'success' : 'info',
+        enabled
+          ? `Payload capture enabled (${durationMinutes}m RAM-only window).`
+          : 'Payload capture disabled (existing RAM entries kept until cleared or expired).'
+      );
+      return true;
+    } catch (err) {
+      this.pushToast('error', extractErrorMessage(err));
+      return false;
+    } finally {
+      this.auditCaptureBusy = false;
+    }
+  };
+
+  clearAuditCapture = async (): Promise<void> => {
+    if (this.auditCaptureBusy || this.authState !== 'authenticated') return;
+    this.auditCaptureBusy = true;
+    try {
+      await api.clearAuditCapture();
+      this.auditCaptureClearSeq += 1;
+      await this.loadAuditCapture();
+      this.pushToast('info', 'Cleared RAM payload buffer.');
+    } catch (err) {
+      this.pushToast('error', extractErrorMessage(err));
+    } finally {
+      this.auditCaptureBusy = false;
+    }
+  };
+
+  togglePauseAuditStream = (): void => {
+    if (!this.pausedAuditStream) {
+      this.pausedAuditStream = true;
+      this.pushToast('info', 'Audit stream paused. Incoming events are buffered.');
+      return;
+    }
+
+    this.pausedAuditStream = false;
+    const queued = this.pendingAuditEntries;
+    this.pendingAuditEntries = [];
+    if (queued.length > 0) {
+      const combined = [...queued, ...this.auditLogs];
+      this.replaceAuditLogs(combined);
+      this.pushToast(
+        'success',
+        `Resumed stream (+${queued.length} buffered ${queued.length === 1 ? 'event' : 'events'}).`
+      );
+    } else {
+      this.pushToast('info', 'Audit stream resumed.');
+    }
+  };
+
   setAuditFilter = async (next: AuditFilter): Promise<void> => {
     this.auditFilter = { ...next };
+    this.pendingAuditEntries = [];
     await this.loadAudit(true);
   };
 
@@ -347,6 +473,16 @@ export class ConsoleStore {
   pushToast = (tone: ToastItem['tone'], message: string): void => {
     const id = ++this.toastSeq;
     const next = [...this.toasts, { id, tone, message }];
+    if (next.length > 5) {
+      const evicted = next.slice(0, next.length - 5);
+      for (const item of evicted) {
+        const evictedTimer = this.toastTimers.get(item.id);
+        if (evictedTimer !== undefined) {
+          window.clearTimeout(evictedTimer);
+          this.toastTimers.delete(item.id);
+        }
+      }
+    }
     this.toasts = next.slice(-5);
 
     const timer = window.setTimeout(() => {
@@ -370,6 +506,8 @@ export class ConsoleStore {
 
   dispose = (): void => {
     this.disposed = true;
+    this.removeHashListener();
+    this.clearRelativeTimeTicker();
     this.bootstrapAbort?.abort();
     this.auditAbort?.abort();
     this.disconnectSse();
@@ -410,6 +548,12 @@ export class ConsoleStore {
     this.pats = [];
     this.oauthClients = [];
     this.auditLogs = [];
+    this.pendingAuditEntries = [];
+    this.pausedAuditStream = false;
+    this.auditCapture = null;
+    this.auditCaptureBusy = false;
+    this.auditCaptureClearSeq += 1;
+    this.pendingEditOAuthClientId = null;
     this.auditHasMore = false;
     this.dataError = null;
     this.auditError = null;
@@ -448,8 +592,17 @@ export class ConsoleStore {
       return;
     }
 
+    if (this.pausedAuditStream) {
+      if (this.pendingAuditEntries.some((item) => item.id === entry.id)) return;
+      this.pendingAuditEntries = [entry, ...this.pendingAuditEntries].slice(0, MAX_AUDIT_ITEMS);
+      return;
+    }
+
     const combined = [entry, ...this.auditLogs];
     this.replaceAuditLogs(combined);
+    if (this.auditCapture?.enabled) {
+      void this.loadAuditCapture();
+    }
   }
 
   private connectSse(): void {
@@ -517,6 +670,7 @@ export class ConsoleStore {
       }
 
       this.sseStatus = 'reconnecting';
+      void this.probeSessionAfterSseError();
       const delay = SSE_BACKOFF_MS[Math.min(this.sseAttempt, SSE_BACKOFF_MS.length - 1)];
       this.sseAttempt += 1;
 
@@ -525,6 +679,51 @@ export class ConsoleStore {
         this.connectSse();
       }, delay);
     };
+  }
+
+  private async probeSessionAfterSseError(): Promise<void> {
+    if (this.sessionProbeInFlight || this.disposed || this.authState !== 'authenticated') return;
+    this.sessionProbeInFlight = true;
+    try {
+      await api.getSession();
+    } catch (err) {
+      if (!this.disposed && err instanceof ApiError && err.status === 401) {
+        this.handleSessionExpired();
+      }
+    } finally {
+      this.sessionProbeInFlight = false;
+    }
+  }
+
+  private ensureHashListener(): void {
+    if (typeof window === 'undefined' || this.hashChangeHandler) return;
+    this.hashChangeHandler = () => {
+      const next = readTabFromHash();
+      if (next && next !== this.activeTab) {
+        this.activeTab = next;
+      }
+    };
+    window.addEventListener('hashchange', this.hashChangeHandler);
+  }
+
+  private removeHashListener(): void {
+    if (typeof window === 'undefined' || !this.hashChangeHandler) return;
+    window.removeEventListener('hashchange', this.hashChangeHandler);
+    this.hashChangeHandler = null;
+  }
+
+  private ensureRelativeTimeTicker(): void {
+    if (typeof window === 'undefined' || this.relativeTickTimer !== null) return;
+    this.relativeTickTimer = window.setInterval(() => {
+      this.relativeTimeTick += 1;
+    }, RELATIVE_TIME_TICK_MS);
+  }
+
+  private clearRelativeTimeTicker(): void {
+    if (this.relativeTickTimer !== null) {
+      window.clearInterval(this.relativeTickTimer);
+      this.relativeTickTimer = null;
+    }
   }
 
   private disconnectSse(): void {

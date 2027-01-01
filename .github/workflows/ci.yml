@@ -81,7 +81,55 @@ jobs:
         run: dotnet test Muara.slnx -c Release --no-build --verbosity normal
 
       - name: Check vulnerable NuGet packages
-        run: dotnet list Muara.slnx package --vulnerable --include-transitive
+        run: |
+          tmp_json=$(mktemp)
+          trap 'rm -f "$tmp_json"' EXIT
+          dotnet_exit=0
+          dotnet list Muara.slnx package --vulnerable --include-transitive --format json > "$tmp_json" || dotnet_exit=$?
+          if [ "$dotnet_exit" -ne 0 ]; then
+            cat "$tmp_json" >&2
+            exit "$dotnet_exit"
+          fi
+          python3 - "$tmp_json" <<'PY'
+          import json
+          import sys
+
+          with open(sys.argv[1], "r", encoding="utf-8") as fh:
+              data = json.load(fh)
+
+          problems = [p for p in data.get("problems", []) if str(p.get("level") or "").lower() == "error"]
+          if problems:
+              for p in problems:
+                  print(f"ERROR: {p.get('text', 'Unknown dotnet list problem')}", file=sys.stderr)
+              sys.exit(1)
+
+          findings = []
+          for project in data.get("projects", []):
+              proj_path = project.get("path", "<unknown>")
+              for fw in project.get("frameworks", []):
+                  fw_name = fw.get("framework", "<unknown>")
+                  for section, kind in (("topLevelPackages", "top-level"), ("transitivePackages", "transitive")):
+                      for pkg in fw.get(section, []) or []:
+                          for vuln in pkg.get("vulnerabilities") or []:
+                              url = vuln.get("advisoryurl") or vuln.get("advisoryUrl") or ""
+                              findings.append((
+                                  proj_path,
+                                  fw_name,
+                                  kind,
+                                  pkg.get("id", "<unknown>"),
+                                  pkg.get("resolvedVersion", "<unknown>"),
+                                  vuln.get("severity", "Unknown"),
+                                  url,
+                              ))
+
+          if findings:
+              print("Vulnerable NuGet packages detected:", file=sys.stderr)
+              for proj, fw, kind, pkg_id, ver, sev, url in findings:
+                  print(f"  - [{sev}] {pkg_id} {ver} ({kind}, {proj} [{fw}]): {url}", file=sys.stderr)
+              sys.exit(1)
+
+          print("No vulnerable NuGet packages found.")
+          PY
 
   docker-smoke:
     needs: build-and-test

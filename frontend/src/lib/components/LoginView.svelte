@@ -25,13 +25,21 @@
   }
 </script>
 
-<main class="flex min-h-screen items-center justify-center bg-canvas px-4 py-12">
+<main class="muara-ambient-glow flex min-h-screen items-center justify-center bg-canvas px-4 py-12">
   <div class="w-full max-w-md rounded-2xl border border-line bg-surface p-8 shadow-2xl shadow-black/60">
     <div class="mb-6 flex flex-col items-start gap-4">
-      <BrandLogo size="lg" />
+      <div class="flex w-full items-center justify-between gap-3">
+        <BrandLogo size="lg" />
+        <span class="rounded-md border border-line bg-canvas px-2 py-0.5 font-mono text-[11px] text-ink-muted">
+          muara serve
+        </span>
+      </div>
       <div>
         <h1 class="text-xl font-semibold tracking-tight text-ink">Operator Console</h1>
         <p class="mt-1 text-sm text-ink-muted">
+          Where all your MCP servers meet. One OAuth 2.1 door, zero IdP.
+        </p>
+        <p class="mt-2 text-xs text-ink-dim">
           Localhost-only administration port. Enter the owner passphrase to unlock gateway controls.
         </p>
       </div>
@@ -67,7 +75,7 @@
             autocomplete="current-password"
             placeholder="Enter passphrase"
             required
-            class="w-full rounded-lg border border-line bg-canvas py-2.5 pl-3.5 pr-11 text-sm text-ink placeholder:text-ink-dim focus:border-accent focus:outline-none"
+            class="w-full rounded-lg border border-line bg-canvas py-2.5 pl-3.5 pr-11 text-sm text-ink placeholder:text-ink-dim focus:border-accent"
           />
           <button
             type="button"

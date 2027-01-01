@@ -32,6 +32,7 @@ public static class AdminEndpoints
     public static IEndpointRouteBuilder MapAdminEndpoints(this IEndpointRouteBuilder endpoints)
     {
         endpoints.MapGet("/", HandleAdminRoot);
+        endpoints.MapGet("/favicon.ico", static () => Results.NoContent());
         endpoints.MapGet("/assets/{*path}", HandleAdminAsset);
 
         var api = endpoints.MapGroup("/admin/api");
@@ -60,13 +61,20 @@ public static class AdminEndpoints
         api.MapGet("/pats", HandleListPatsAsync);
         api.MapPost("/pats", HandleCreatePatAsync);
         api.MapPost("/pats/{id}/revoke", HandleRevokePatAsync);
+        api.MapDelete("/pats/{id}", HandleDeletePatAsync);
 
         api.MapGet("/oauth-clients", HandleListOAuthClientsAsync);
         api.MapPost("/oauth-clients", HandleCreateOAuthClientAsync);
+        api.MapPut("/oauth-clients/{clientId}", HandleUpdateOAuthClientAsync);
         api.MapPost("/oauth-clients/{clientId}/rotate-secret", HandleRotateOAuthClientSecretAsync);
         api.MapPost("/oauth-clients/{clientId}/revoke", HandleRevokeOAuthClientAsync);
+        api.MapDelete("/oauth-clients/{clientId}", HandleDeleteOAuthClientAsync);
 
         api.MapGet("/audit", HandleGetAuditLogsAsync);
+        api.MapGet("/audit/capture", HandleGetAuditCaptureStatus);
+        api.MapPost("/audit/capture", HandleSetAuditCapture);
+        api.MapDelete("/audit/capture", HandleClearAuditCapture);
+        api.MapGet("/audit/{requestId}/payload", HandleGetAuditPayload);
         api.MapGet("/events", HandleSseEvents);
 
         return endpoints;
@@ -240,6 +248,10 @@ public static class AdminEndpoints
         }
 
         var now = DateTimeOffset.UtcNow;
+        var expiringCutoff = now.AddDays(7);
+        var windowStart = now.AddHours(-24);
+        const int maxTelemetryScanRows = 5_000;
+
         var profilesCount = await db.Profiles.AsNoTracking().CountAsync(ct).ConfigureAwait(false);
         var patRows = await db.Pats
             .AsNoTracking()
@@ -247,18 +259,144 @@ public static class AdminEndpoints
             .Select(p => p.ExpiresUtc)
             .ToListAsync(ct)
             .ConfigureAwait(false);
-        var activePatsCount = patRows.Count(exp =>
-            exp is null ||
-            (DateTimeOffset.TryParse(exp, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var dto) && dto > now));
+
+        var activePatsCount = 0;
+        var expiringPatsCount = 0;
+        foreach (var exp in patRows)
+        {
+            if (exp is null)
+            {
+                activePatsCount++;
+                continue;
+            }
+
+            if (DateTimeOffset.TryParse(exp, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var dto) && dto > now)
+            {
+                activePatsCount++;
+                if (dto <= expiringCutoff)
+                {
+                    expiringPatsCount++;
+                }
+            }
+        }
 
         var oauthClientRows = await db.OAuthClients
             .AsNoTracking()
             .Where(c => c.RevokedUtc == null)
-            .Select(c => new { c.IsDynamic, c.ExpiresUtc })
+            .Select(c => new { c.IsDynamic, c.ExpiresUtc, c.RedirectUrisJson })
             .ToListAsync(ct)
             .ConfigureAwait(false);
-        var activeOAuthClientsCount = oauthClientRows.Count(c =>
-            !c.IsDynamic || !OAuthEndpoints.IsExpiredUtc(c.ExpiresUtc, now));
+
+        var activeOAuthClientsCount = 0;
+        var unconfiguredOAuthClientsCount = 0;
+        var expiringOAuthClientsCount = 0;
+        foreach (var client in oauthClientRows)
+        {
+            var isActive = !client.IsDynamic || !OAuthEndpoints.IsExpiredUtc(client.ExpiresUtc, now);
+            if (!isActive)
+            {
+                continue;
+            }
+
+            activeOAuthClientsCount++;
+            if (OAuthClientJsonHelper.DeserializeRedirectUris(client.RedirectUrisJson).Count == 0)
+            {
+                unconfiguredOAuthClientsCount++;
+            }
+
+            if (client.IsDynamic &&
+                client.ExpiresUtc is not null &&
+                DateTimeOffset.TryParse(client.ExpiresUtc, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var expDto) &&
+                expDto > now &&
+                expDto <= expiringCutoff)
+            {
+                expiringOAuthClientsCount++;
+            }
+        }
+
+        var auditRows = await db.AuditLogs
+            .AsNoTracking()
+            .OrderByDescending(a => a.TimestampUtc)
+            .ThenByDescending(a => a.Id)
+            .Take(maxTelemetryScanRows)
+            .Select(a => new { a.TimestampUtc, a.Decision, a.DurationMs, a.UpstreamSlug })
+            .ToListAsync(ct)
+            .ConfigureAwait(false);
+
+        var totalCalls = 0;
+        var allowCalls = 0;
+        var denyCalls = 0;
+        var errorCalls = 0;
+        long totalDurationMs = 0;
+        var durations = new List<long>();
+        var upstreamAccum = new Dictionary<string, (int Calls, long TotalDurationMs, long LastDurationMs)>(StringComparer.Ordinal);
+        DateTimeOffset? oldestScannedUtc = null;
+
+        foreach (var row in auditRows)
+        {
+            if (!DateTimeOffset.TryParse(row.TimestampUtc, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var ts))
+            {
+                continue;
+            }
+
+            var utcTs = ts.ToUniversalTime();
+            oldestScannedUtc = utcTs;
+            if (utcTs < windowStart)
+            {
+                continue;
+            }
+
+            totalCalls++;
+            var dur = Math.Max(0, row.DurationMs);
+            totalDurationMs += dur;
+            durations.Add(dur);
+
+            switch (row.Decision)
+            {
+                case ServerConstants.Decisions.Allow:
+                    allowCalls++;
+                    break;
+                case ServerConstants.Decisions.Deny:
+                    denyCalls++;
+                    break;
+                case ServerConstants.Decisions.Error:
+                    errorCalls++;
+                    break;
+            }
+
+            if (!string.IsNullOrWhiteSpace(row.UpstreamSlug))
+            {
+                var slug = row.UpstreamSlug.Trim();
+                if (upstreamAccum.TryGetValue(slug, out var current))
+                {
+                    upstreamAccum[slug] = (current.Calls + 1, current.TotalDurationMs + dur, current.LastDurationMs);
+                }
+                else
+                {
+                    // Rows are ordered descending by timestamp, so the first entry is the most recent call.
+                    upstreamAccum[slug] = (1, dur, dur);
+                }
+            }
+        }
+
+        durations.Sort();
+        var avgDurationMs = totalCalls == 0 ? 0L : (long)Math.Round((double)totalDurationMs / totalCalls);
+        var p95DurationMs = totalCalls == 0
+            ? 0L
+            : durations[Math.Clamp((int)Math.Ceiling(0.95 * totalCalls) - 1, 0, totalCalls - 1)];
+        var truncated = auditRows.Count == maxTelemetryScanRows &&
+                        oldestScannedUtc is { } oldest &&
+                        oldest >= windowStart;
+
+        var upstreamStats24h = upstreamAccum.ToDictionary(
+            kvp => kvp.Key,
+            kvp => new
+            {
+                calls = kvp.Value.Calls,
+                avgDurationMs = (long)Math.Round((double)kvp.Value.TotalDurationMs / kvp.Value.Calls),
+                lastDurationMs = kvp.Value.LastDurationMs
+            },
+            StringComparer.Ordinal);
 
         var opts = options.Value;
         var uptimeSeconds = (long)Math.Max(0, (now - ProcessStartUtc).TotalSeconds);
@@ -278,9 +416,22 @@ public static class AdminEndpoints
             profilesCount,
             activePatsCount,
             activeOAuthClientsCount,
+            unconfiguredOAuthClientsCount,
+            expiringCredentialsCount = expiringPatsCount + expiringOAuthClientsCount,
             totalTools,
             activeSessionsCount = sessionRegistry.ActiveSessionCount,
-            allowPrivateNetworkUpstreams = opts.Security.AllowPrivateNetworkUpstreams
+            allowPrivateNetworkUpstreams = opts.Security.AllowPrivateNetworkUpstreams,
+            telemetry24h = new
+            {
+                totalCalls,
+                allowCalls,
+                denyCalls,
+                errorCalls,
+                avgDurationMs,
+                p95DurationMs,
+                truncated
+            },
+            upstreamStats24h
         });
     }
 
@@ -363,16 +514,18 @@ public static class AdminEndpoints
         var items = new List<UpstreamToolInspectorItem>(snapshotTools.Count);
         foreach (var tool in snapshotTools)
         {
-            var (schemaJson, truncated) = SerializeBoundedInputSchema(
+            var (schemaJson, truncated) = RedactedJsonSerializer.SerializeBounded(
                 tool.InputSchema,
                 ServerConstants.MaxToolSchemaBytes,
                 outputRedactor);
             items.Add(new UpstreamToolInspectorItem(
-                Name: tool.Name,
+                Name: outputRedactor.Redact(tool.Name),
                 Description: tool.Description is null ? null : outputRedactor.Redact(tool.Description),
                 InputSchemaJson: schemaJson,
                 InputSchemaTruncated: truncated,
-                ReadOnlyHint: tool.Annotations?.ReadOnlyHint));
+                ReadOnlyHint: tool.Annotations?.ReadOnlyHint,
+                DestructiveHint: tool.Annotations?.DestructiveHint,
+                OpenWorldHint: tool.Annotations?.OpenWorldHint));
         }
 
         return Results.Ok(new UpstreamToolInspectorResponse(
@@ -381,156 +534,6 @@ public static class AdminEndpoints
             HealthState: healthState,
             LastCheckedUtc: lastCheckedUtc,
             Tools: items));
-    }
-
-    private static (string Json, bool Truncated) SerializeBoundedInputSchema(
-        JsonElement schema,
-        int maxBytes,
-        IOutputRedactor redactor)
-    {
-        if (schema.ValueKind is JsonValueKind.Undefined or JsonValueKind.Null)
-        {
-            return ("{}", false);
-        }
-
-        using var buffer = new BoundedUtf8Stream(maxBytes);
-        using (var writer = new Utf8JsonWriter(buffer, new JsonWriterOptions { Indented = false }))
-        {
-            WriteRedactedJsonElement(writer, schema, redactor, buffer);
-            if (!buffer.Exceeded)
-            {
-                writer.Flush();
-            }
-        }
-
-        return buffer.Exceeded
-            ? ("{}", true)
-            : (buffer.GetUtf8String(), false);
-    }
-
-    private static void WriteRedactedJsonElement(
-        Utf8JsonWriter writer,
-        JsonElement element,
-        IOutputRedactor redactor,
-        BoundedUtf8Stream stream)
-    {
-        if (stream.Exceeded || writer.BytesCommitted + writer.BytesPending > stream.MaxBytes)
-        {
-            stream.MarkExceeded();
-            return;
-        }
-
-        switch (element.ValueKind)
-        {
-            case JsonValueKind.Object:
-                writer.WriteStartObject();
-                foreach (var prop in element.EnumerateObject())
-                {
-                    if (stream.Exceeded || writer.BytesCommitted + writer.BytesPending > stream.MaxBytes)
-                    {
-                        stream.MarkExceeded();
-                        return;
-                    }
-
-                    writer.WritePropertyName(redactor.Redact(prop.Name));
-                    WriteRedactedJsonElement(writer, prop.Value, redactor, stream);
-                }
-
-                if (!stream.Exceeded)
-                {
-                    writer.WriteEndObject();
-                }
-                break;
-
-            case JsonValueKind.Array:
-                writer.WriteStartArray();
-                foreach (var item in element.EnumerateArray())
-                {
-                    if (stream.Exceeded || writer.BytesCommitted + writer.BytesPending > stream.MaxBytes)
-                    {
-                        stream.MarkExceeded();
-                        return;
-                    }
-
-                    WriteRedactedJsonElement(writer, item, redactor, stream);
-                }
-
-                if (!stream.Exceeded)
-                {
-                    writer.WriteEndArray();
-                }
-                break;
-
-            case JsonValueKind.String:
-                writer.WriteStringValue(redactor.Redact(element.GetString() ?? string.Empty));
-                break;
-
-            default:
-                element.WriteTo(writer);
-                break;
-        }
-    }
-
-    private sealed class BoundedUtf8Stream(int maxBytes) : Stream
-    {
-        private readonly MemoryStream _buffer = new(Math.Min(maxBytes, 4096));
-
-        public int MaxBytes => maxBytes;
-        public bool Exceeded { get; private set; }
-        public override bool CanRead => false;
-        public override bool CanSeek => false;
-        public override bool CanWrite => true;
-        public override long Length => _buffer.Length;
-        public override long Position
-        {
-            get => _buffer.Position;
-            set => throw new NotSupportedException();
-        }
-
-        public void MarkExceeded()
-        {
-            if (!Exceeded)
-            {
-                Exceeded = true;
-                _buffer.SetLength(0);
-            }
-        }
-
-        public override void Write(byte[] buffer, int offset, int count) =>
-            Write(buffer.AsSpan(offset, count));
-
-        public override void Write(ReadOnlySpan<byte> buffer)
-        {
-            if (Exceeded)
-            {
-                return;
-            }
-
-            if (_buffer.Length + buffer.Length > maxBytes)
-            {
-                MarkExceeded();
-                return;
-            }
-
-            _buffer.Write(buffer);
-        }
-
-        public string GetUtf8String() => Encoding.UTF8.GetString(_buffer.GetBuffer(), 0, (int)_buffer.Length);
-
-        public override void Flush() { }
-        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
-        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
-        public override void SetLength(long value) => throw new NotSupportedException();
-
-        protected override void Dispose(bool disposing)
-        {
-            if (disposing)
-            {
-                _buffer.Dispose();
-            }
-
-            base.Dispose(disposing);
-        }
     }
 
     private static async Task<IResult> HandleCreateUpstreamAsync(
@@ -830,6 +833,15 @@ public static class AdminEndpoints
         return result.IsSuccess ? Results.NoContent() : MapError(result.Error!);
     }
 
+    private static async Task<IResult> HandleDeletePatAsync(
+        string id,
+        IMediator mediator,
+        CancellationToken ct)
+    {
+        var result = await mediator.SendAsync(new DeletePatCommand(id), ct).ConfigureAwait(false);
+        return result.IsSuccess ? Results.NoContent() : MapError(result.Error!);
+    }
+
     private static async Task<IResult> HandleListOAuthClientsAsync(IMediator mediator, CancellationToken ct)
     {
         var result = await mediator.SendAsync(new ListOAuthClientsQuery(), ct).ConfigureAwait(false);
@@ -845,6 +857,18 @@ public static class AdminEndpoints
         return result.IsSuccess
             ? Results.Json(result.Value, statusCode: StatusCodes.Status201Created)
             : MapError(result.Error!);
+    }
+
+    private static async Task<IResult> HandleUpdateOAuthClientAsync(
+        string clientId,
+        UpdateOAuthClientRequest body,
+        IMediator mediator,
+        CancellationToken ct)
+    {
+        var result = await mediator.SendAsync(
+            new UpdateOAuthClientCommand(clientId, body.ClientName, body.RedirectUris, body.AllowedProfileSlug),
+            ct).ConfigureAwait(false);
+        return result.IsSuccess ? Results.Ok(result.Value) : MapError(result.Error!);
     }
 
     private static async Task<IResult> HandleRotateOAuthClientSecretAsync(
@@ -863,6 +887,63 @@ public static class AdminEndpoints
     {
         var result = await mediator.SendAsync(new RevokeOAuthClientCommand(clientId), ct).ConfigureAwait(false);
         return result.IsSuccess ? Results.NoContent() : MapError(result.Error!);
+    }
+
+    private static async Task<IResult> HandleDeleteOAuthClientAsync(
+        string clientId,
+        IMediator mediator,
+        CancellationToken ct)
+    {
+        var result = await mediator.SendAsync(new DeleteOAuthClientCommand(clientId), ct).ConfigureAwait(false);
+        return result.IsSuccess ? Results.NoContent() : MapError(result.Error!);
+    }
+
+    private static IResult HandleGetAuditCaptureStatus(LiveAuditPayloadBuffer payloadBuffer) =>
+        Results.Ok(payloadBuffer.GetStatus());
+
+    private static IResult HandleSetAuditCapture(
+        SetAuditCaptureRequest body,
+        LiveAuditPayloadBuffer payloadBuffer)
+    {
+        if (body.DurationMinutes is { } mins &&
+            mins is < 1 or > LiveAuditPayloadBuffer.MaxDurationMinutes)
+        {
+            return ErrorResult(
+                StatusCodes.Status400BadRequest,
+                MuaraConstants.ErrorCodes.ValidationFailed,
+                $"durationMinutes must be between 1 and {LiveAuditPayloadBuffer.MaxDurationMinutes}.");
+        }
+
+        if (!payloadBuffer.TrySetCapture(body.Enabled, body.DurationMinutes, out var status))
+        {
+            return ErrorResult(
+                StatusCodes.Status403Forbidden,
+                ServerConstants.ErrorCodes.Forbidden,
+                "Live payload capture is disabled by configuration.");
+        }
+
+        return Results.Ok(status);
+    }
+
+    private static IResult HandleClearAuditCapture(LiveAuditPayloadBuffer payloadBuffer)
+    {
+        payloadBuffer.Clear();
+        return Results.NoContent();
+    }
+
+    private static IResult HandleGetAuditPayload(
+        string requestId,
+        LiveAuditPayloadBuffer payloadBuffer)
+    {
+        if (!payloadBuffer.TryGet(requestId, out var entry) || entry is null)
+        {
+            return ErrorResult(
+                StatusCodes.Status404NotFound,
+                MuaraConstants.ErrorCodes.NotFound,
+                "Captured payload was not found.");
+        }
+
+        return Results.Ok(entry);
     }
 
     private static async Task<IResult> HandleGetAuditLogsAsync(
@@ -1025,12 +1106,19 @@ public static class AdminEndpoints
 
     public sealed record LoginRequest(string? Passphrase);
     public sealed record ToggleUpstreamRequest(bool Enabled);
+    public sealed record UpdateOAuthClientRequest(
+        string ClientName,
+        IReadOnlyList<string> RedirectUris,
+        string? AllowedProfileSlug = null);
+    public sealed record SetAuditCaptureRequest(bool Enabled, int? DurationMinutes = null);
     public sealed record UpstreamToolInspectorItem(
         string Name,
         string? Description,
         string InputSchemaJson,
         bool InputSchemaTruncated,
-        bool? ReadOnlyHint);
+        bool? ReadOnlyHint,
+        bool? DestructiveHint = null,
+        bool? OpenWorldHint = null);
     public sealed record UpstreamToolInspectorResponse(
         string UpstreamId,
         string Slug,
