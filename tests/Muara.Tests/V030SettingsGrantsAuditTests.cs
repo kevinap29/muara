@@ -350,7 +350,8 @@ public sealed class V030SettingsGrantsAuditTests : IDisposable
             Assert.Equal(45, ((JsonElement)probeItem.Value).GetInt32());
             var breakerItem = initial.Settings.Single(s => s.Key == SettingKeyRegistry.ProxyCircuitBreakerFailureThreshold);
             Assert.Equal("default", breakerItem.Source);
-            Assert.Equal("configured", initial.ReadOnlySecurity.Single(r => r.Key == "Security.MasterKey").Value);
+            Assert.Equal("configured (env)", initial.ReadOnlySecurity.Single(r => r.Key == "Security.MasterKey").Value);
+            Assert.Equal("env", initial.ReadOnlySecurity.Single(r => r.Key == "Security.MasterKey").Source);
             Assert.Equal("configured", initial.ReadOnlySecurity.Single(r => r.Key == "Security.OwnerPassphraseHash").Value);
 
             // Read-only & unknown keys -> 400.

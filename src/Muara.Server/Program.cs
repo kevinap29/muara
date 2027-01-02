@@ -1,10 +1,5 @@
-using Microsoft.Extensions.DependencyInjection;
-using Muara.Core.Contracts;
-using Muara.Core.Data;
 using Muara.Server;
 using Muara.Server.Cli;
-using Muara.Server.Features.Auth;
-using Muara.Server.Services;
 using Muara.Server.Stdio;
 
 if (CliCommands.IsStdioCommand(args))
@@ -25,30 +20,4 @@ if (cliExitCode.HasValue)
     return cliExitCode.Value;
 }
 
-Microsoft.AspNetCore.Builder.WebApplication app;
-try
-{
-    app = MuaraHostBuilder.Build(args);
-}
-catch (InvalidOperationException ex)
-{
-    Console.Error.WriteLine($"Configuration error: {ex.Message}");
-    return 1;
-}
-
-await using (app)
-{
-    var schemaInitializer = app.Services.GetRequiredService<IDbFirstSchemaInitializer>();
-    await schemaInitializer.InitializeAsync().ConfigureAwait(false);
-
-    var settingsProvider = app.Services.GetRequiredService<GatewaySettingsProvider>();
-    await settingsProvider.ReloadAsync().ConfigureAwait(false);
-
-    var dbContextFactory = app.Services.GetRequiredService<Microsoft.EntityFrameworkCore.IDbContextFactory<MuaraDbContext>>();
-    await OAuthClientBootstrap.EnsureDefaultClientAsync(dbContextFactory).ConfigureAwait(false);
-
-    // UpstreamHealthProbeService owns the single initial non-blocking catalog warm-up and recurring probes.
-    await app.RunAsync().ConfigureAwait(false);
-}
-
-return 0;
+return await MuaraServerRunner.RunServeLoopAsync(args).ConfigureAwait(false);

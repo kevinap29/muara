@@ -27,7 +27,6 @@ namespace Muara.Server.Endpoints;
 
 public static class AdminEndpoints
 {
-    private static readonly DateTimeOffset ProcessStartUtc = DateTimeOffset.UtcNow;
     private static readonly TimeSpan SseHeartbeatInterval = TimeSpan.FromSeconds(20);
 
     public static IEndpointRouteBuilder MapAdminEndpoints(this IEndpointRouteBuilder endpoints)
@@ -47,6 +46,7 @@ public static class AdminEndpoints
         api.MapGet("/settings", HandleGetSettingsAsync);
         api.MapPut("/settings", HandleUpdateSettingsAsync);
         api.MapDelete("/settings", HandleResetSettingAsync);
+        api.MapPost("/system/restart", HandleSystemRestartAsync);
 
         api.MapGet("/upstreams", HandleGetUpstreamsAsync);
         api.MapGet("/upstreams/{idOrSlug}/tools", HandleGetUpstreamToolsAsync);
@@ -441,7 +441,7 @@ public static class AdminEndpoints
             StringComparer.Ordinal);
 
         var opts = options.Value;
-        var uptimeSeconds = (long)Math.Max(0, (now - ProcessStartUtc).TotalSeconds);
+        var uptimeSeconds = (long)Math.Max(0, (now - boundPorts.StartedUtc).TotalSeconds);
 
         return Results.Ok(new
         {
@@ -531,6 +531,45 @@ public static class AdminEndpoints
             new ResetSettingCommand(key, context.TraceIdentifier),
             ct).ConfigureAwait(false);
         return result.IsSuccess ? Results.Ok(result.Value) : MapError(result.Error!);
+    }
+
+    private static async Task<IResult> HandleSystemRestartAsync(
+        HttpContext context,
+        ServerRestartCoordinator restartCoordinator,
+        IAuditLogWriter auditLogWriter,
+        CancellationToken ct)
+    {
+        if (!restartCoordinator.TryReserveRestart(out var retryAfterSeconds, out var restartAfterMs))
+        {
+            context.Response.Headers.RetryAfter = retryAfterSeconds.ToString(CultureInfo.InvariantCulture);
+            return ErrorResult(
+                StatusCodes.Status429TooManyRequests,
+                ServerConstants.ErrorCodes.RateLimited,
+                $"Restart cooldown active. Retry in {retryAfterSeconds}s.");
+        }
+
+        await auditLogWriter.WriteAsync(new AuditLogEntry(
+            context.TraceIdentifier,
+            ServerConstants.ActorTypes.Admin,
+            ProfileSlug: null,
+            UpstreamSlug: null,
+            ToolName: ServerConstants.SystemRestartToolName,
+            ServerConstants.Decisions.Allow,
+            ErrorCode: null,
+            DurationMs: 0,
+            Summary: "In-process host restart requested by Admin Console.",
+            ClientId: null,
+            ActorName: "Admin Console"), ct).ConfigureAwait(false);
+
+        restartCoordinator.ScheduleHostStop();
+
+        return Results.Accepted(
+            uri: null,
+            value: new
+            {
+                status = "restarting",
+                restartAfterMs
+            });
     }
 
     private static async Task<IResult> HandleGetUpstreamsAsync(IMediator mediator, CancellationToken ct)
@@ -1048,7 +1087,8 @@ public static class AdminEndpoints
 
     private static IResult HandleSseEvents(
         HttpContext context,
-        AdminEventBroadcaster eventBroadcaster)
+        AdminEventBroadcaster eventBroadcaster,
+        IHostApplicationLifetime lifetime)
     {
         var session = GetAdminSession(context);
         if (session is null)
@@ -1070,13 +1110,17 @@ public static class AdminEndpoints
         context.Response.Headers["X-Accel-Buffering"] = "no";
         context.Response.Headers.CacheControl = "no-cache, no-transform";
 
-        return TypedResults.ServerSentEvents(StreamEventsAsync(subscription, context.RequestAborted));
+        return TypedResults.ServerSentEvents(StreamEventsAsync(subscription, lifetime.ApplicationStopping, context.RequestAborted));
     }
 
     private static async IAsyncEnumerable<SseItem<AdminEventPayload>> StreamEventsAsync(
         AdminEventSubscription subscription,
-        [EnumeratorCancellation] CancellationToken ct)
+        CancellationToken applicationStopping,
+        [EnumeratorCancellation] CancellationToken requestAborted)
     {
+        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(requestAborted, applicationStopping);
+        var ct = linkedCts.Token;
+
         await using (subscription.ConfigureAwait(false))
         {
             var connected = new AdminEventPayload("connected", DateTimeOffset.UtcNow, new { ok = true });

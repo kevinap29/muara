@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.1] - 2027-01-02
+
+### Added
+- **Cross-Platform In-Process Host Reload & "Restart Muara" Action (`MuaraServerRunner.cs`, `ServerRestartCoordinator.cs`, `AdminEndpoints.cs`, `SettingsTab.svelte`):**
+  - Wrapped `serve` mode in an in-process `WebApplication` reload loop (`--stdio` and CLI subcommands unaffected) with zero child-process spawning and bounded TCP re-bind retries (`5 x 250ms` on `AddressInUseException` / `SocketError.AddressAlreadyInUse`) for safe socket release across Linux `systemd`, non-root/read-only Docker, Windows, and macOS.
+  - Added `POST /admin/api/system/restart` strictly on `:8201` (hard `404` on `:8200`) requiring Admin session cookie + `X-Muara-CSRF`, recording an `admin` audit row (`tool_name = "system.restart"`), enforcing a cross-restart `10s` cooldown (`429 RATE_LIMITED` + `Retry-After`), returning `202 Accepted` (`{ status: "restarting", restartAfterMs }`), closing active Admin SSE streams promptly via `ApplicationStopping`, and booting a fresh host that applies saved `Proxy.SessionIdleMinutes` and `Proxy.MaxIdleSessionCount` values.
+  - Replaced the static `pendingRestart` pill in `SettingsTab.svelte` with a **Restart Muara** button -> native `<dialog {@attach}>` confirmation modal -> `POST /admin/api/system/restart` -> automatic `/admin/api/overview` reconnect polling and settings/SSE refresh.
+
+### Fixed
+- **Accurate `Security.MasterKey` Posture Readout (`SettingsSlices.cs`, `SettingsTab.svelte`):**
+  - Distinguishes `"configured (env)"` (`source: "env"`), `"configured (file)"` (`source: "file"`, emerald status when auto-generated `master.key` exists under `MuaraOptions.ResolveDataDirectory`), and `"missing"` (`source: "default"`) without ever exposing key bytes.
+- **`SettingsTab` Reset Alignment (`SettingsTab.svelte`):**
+  - Top-aligned the control + `Reset` wrapper (`sm:items-start`) on tall `string_array` rows (`Auth.AllowedRedirectUriPatterns`) so `Reset` aligns cleanly with the top of the chip editor.
+- **Per-Host Uptime Accuracy (`DualPortIsolationMiddleware.cs`, `AdminEndpoints.cs`):**
+  - Tracked `BoundPortsState.StartedUtc` per host instance so `OverviewDto.uptimeSeconds` accurately reflects uptime after an in-process host reload.
+
+### Changed
+- Bumped SemVer from `0.3.0` to `0.3.1` across code, `frontend/package*.json`, `deploy/`, `bug_report.yml`, and docs (`125/125` passing Release xUnit tests, `0` leaks; no DB migration, `PRAGMA user_version = 3`).
+
 ## [0.3.0] - 2027-01-02
 
 ### Added

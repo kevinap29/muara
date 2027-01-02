@@ -33,7 +33,12 @@ export interface SettingItemDto {
 export interface ReadOnlySecurityItemDto {
   key: string;
   value: string;
-  source: 'default' | 'env';
+  source: 'default' | 'env' | 'file';
+}
+
+export interface SystemRestartResponseDto {
+  status: 'restarting';
+  restartAfterMs: number;
 }
 
 export interface SettingsResponseDto {

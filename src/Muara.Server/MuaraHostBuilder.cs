@@ -24,7 +24,8 @@ public static class MuaraHostBuilder
         string[] args,
         Action<MuaraOptions>? configureOverride = null,
         bool enableEphemeralTestPorts = false,
-        bool suppressDefaultLogging = false)
+        bool suppressDefaultLogging = false,
+        ServerRestartCoordinator? restartCoordinator = null)
     {
         var builder = WebApplication.CreateBuilder(args);
 
@@ -61,7 +62,7 @@ public static class MuaraHostBuilder
             ClientIpResolver.ConfigureForwardedHeaders(opts, startupOptions.Host.TrustedProxyNetworks));
         builder.Services.AddMuaraCore(builder.Configuration, configureOverride);
         builder.Services.AddMuaraProxy();
-        builder.Services.AddMuaraServer();
+        builder.Services.AddMuaraServer(restartCoordinator);
 
         builder.Services
             .AddMcpServer(opts =>

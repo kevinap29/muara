@@ -59,6 +59,8 @@ export class ConsoleStore {
   settingsResettingKey = $state<string | null>(null);
   settingsError = $state<string | null>(null);
   settingsDirtyCount = $state(0);
+  systemRestarting = $state(false);
+  systemRestartPhase = $state<string | null>(null);
   upstreams = $state.raw<UpstreamDto[]>([]);
   profiles = $state.raw<ProfileDto[]>([]);
   pats = $state.raw<PatDto[]>([]);
@@ -93,6 +95,7 @@ export class ConsoleStore {
 
   private eventSource: EventSource | null = null;
   private sseAttempt = 0;
+  private restartAbort: AbortController | null = null;
   private sseReconnectTimer: number | null = null;
   private upstreamRefreshTimer: number | null = null;
   private profileRefreshTimer: number | null = null;
@@ -385,6 +388,7 @@ export class ConsoleStore {
     if (
       this.settingsSaving ||
       this.settingsResettingKey !== null ||
+      this.systemRestarting ||
       this.authState !== 'authenticated'
     ) {
       return false;
@@ -423,6 +427,129 @@ export class ConsoleStore {
       return false;
     } finally {
       this.settingsResettingKey = null;
+    }
+  };
+
+  restartGateway = async (): Promise<boolean> => {
+    if (this.systemRestarting || this.settingsSaving || this.authState !== 'authenticated') {
+      return false;
+    }
+
+    this.restartAbort?.abort();
+    const abort = new AbortController();
+    this.restartAbort = abort;
+
+    this.systemRestarting = true;
+    this.systemRestartPhase = 'Requesting in-process host restart...';
+    this.settingsError = null;
+
+    let restartAfterMs = 250;
+    try {
+      const response = await api.restartSystem();
+      if (typeof response?.restartAfterMs === 'number' && response.restartAfterMs >= 0) {
+        restartAfterMs = response.restartAfterMs;
+      }
+    } catch (err) {
+      if (this.restartAbort === abort) {
+        this.restartAbort = null;
+      }
+      this.systemRestarting = false;
+      this.systemRestartPhase = null;
+      if (err instanceof ApiError && err.status === 401) return false;
+      const msg = extractErrorMessage(err);
+      this.settingsError = msg;
+      this.pushToast('error', msg);
+      return false;
+    }
+
+    // Close the existing SSE stream immediately so the old Kestrel host can drain cleanly.
+    this.disconnectSse();
+    this.systemRestartPhase = 'Waiting for Muara to come back online...';
+
+    const sleep = (ms: number): Promise<boolean> =>
+      new Promise((resolve) => {
+        if (abort.signal.aborted) {
+          resolve(false);
+          return;
+        }
+        const timer = window.setTimeout(() => {
+          abort.signal.removeEventListener('abort', onAbort);
+          resolve(true);
+        }, ms);
+        const onAbort = (): void => {
+          window.clearTimeout(timer);
+          resolve(false);
+        };
+        abort.signal.addEventListener('abort', onAbort, { once: true });
+      });
+
+    try {
+      const initialWaitMs = Math.max(400, restartAfterMs + 350);
+      if (!(await sleep(initialWaitMs))) {
+        return false;
+      }
+
+      const maxAttempts = 30;
+      for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        if (abort.signal.aborted || this.disposed || this.authState !== 'authenticated') {
+          return false;
+        }
+
+        try {
+          const overview = await api.getOverview(abort.signal);
+          if (abort.signal.aborted || this.disposed || this.authState !== 'authenticated') {
+            return false;
+          }
+
+          this.overview = overview;
+          this.systemRestartPhase = 'Reloading settings and gateway state...';
+          await Promise.all([
+            this.loadSettings(true),
+            this.loadCapabilities(),
+            this.refreshUpstreamsAndProfiles()
+          ]);
+
+          if (abort.signal.aborted || this.disposed || this.authState !== 'authenticated') {
+            return false;
+          }
+
+          this.connectSse();
+          this.pushToast(
+            'success',
+            this.settings?.hasPendingRestart
+              ? 'Muara restarted, though restart-required settings still differ from boot values.'
+              : 'Muara restarted and applied updated session limits.'
+          );
+          return true;
+        } catch (err) {
+          if (abort.signal.aborted || this.disposed) {
+            return false;
+          }
+          if (err instanceof ApiError && err.status === 401) {
+            return false;
+          }
+          // Transient connection reset / 502 / 503 while Kestrel re-binds -> retry.
+        }
+
+        if (!(await sleep(500))) {
+          return false;
+        }
+      }
+
+      if (!this.disposed && this.authState === 'authenticated') {
+        this.connectSse();
+        this.pushToast(
+          'warning',
+          'Muara is taking longer than expected to respond. Refresh the page in a moment.'
+        );
+      }
+      return false;
+    } finally {
+      if (this.restartAbort === abort) {
+        this.restartAbort = null;
+      }
+      this.systemRestarting = false;
+      this.systemRestartPhase = null;
     }
   };
 
@@ -701,6 +828,8 @@ export class ConsoleStore {
 
   private resetAuthenticatedState(): void {
     this.auditAbort?.abort();
+    this.restartAbort?.abort();
+    this.restartAbort = null;
     this.clearRefreshTimers();
     this.csrfNonce = '';
     this.sessionExpiresUtc = null;
@@ -714,6 +843,8 @@ export class ConsoleStore {
     this.settingsResettingKey = null;
     this.settingsError = null;
     this.settingsDirtyCount = 0;
+    this.systemRestarting = false;
+    this.systemRestartPhase = null;
     this.upstreams = [];
     this.profiles = [];
     this.pats = [];
