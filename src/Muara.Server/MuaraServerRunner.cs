@@ -35,7 +35,7 @@ public static class MuaraServerRunner
 
         var iteration = 0;
 
-        while (!cancellationToken.IsCancellationRequested)
+        while (!cancellationToken.IsCancellationRequested && !coordinator.IsProcessShuttingDown)
         {
             var isRestartIteration = iteration > 0;
             WebApplication? app = null;
@@ -63,6 +63,13 @@ public static class MuaraServerRunner
                     await InitializeHostAsync(candidate, cancellationToken).ConfigureAwait(false);
                     coordinator.AttachLifetime(candidate.Lifetime);
 
+                    if (cancellationToken.IsCancellationRequested || coordinator.IsProcessShuttingDown)
+                    {
+                        coordinator.DetachLifetime(candidate.Lifetime);
+                        await SafeDisposeAsync(candidate, suppressDefaultLogging).ConfigureAwait(false);
+                        return 0;
+                    }
+
                     // UpstreamHealthProbeService owns the single initial non-blocking catalog warm-up and recurring probes.
                     await candidate.StartAsync(cancellationToken).ConfigureAwait(false);
                     app = candidate;
@@ -71,11 +78,12 @@ public static class MuaraServerRunner
                 catch (Exception ex) when (
                     isRestartIteration &&
                     !cancellationToken.IsCancellationRequested &&
+                    !coordinator.IsProcessShuttingDown &&
                     bindAttempt < effectiveBindMaxRetries &&
                     IsTransientBindConflict(ex))
                 {
                     coordinator.DetachLifetime(candidate.Lifetime);
-                    await SafeDisposeAsync(candidate).ConfigureAwait(false);
+                    await SafeDisposeAsync(candidate, suppressDefaultLogging).ConfigureAwait(false);
 
                     if (effectiveBindRetryDelay > TimeSpan.Zero)
                     {
@@ -89,16 +97,23 @@ public static class MuaraServerRunner
                         }
                     }
                 }
-                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested || coordinator.IsProcessShuttingDown)
                 {
                     coordinator.DetachLifetime(candidate.Lifetime);
-                    await SafeDisposeAsync(candidate).ConfigureAwait(false);
+                    await SafeDisposeAsync(candidate, suppressDefaultLogging).ConfigureAwait(false);
                     return 0;
                 }
-                catch
+                catch (Exception ex)
                 {
                     coordinator.DetachLifetime(candidate.Lifetime);
-                    await SafeDisposeAsync(candidate).ConfigureAwait(false);
+                    await SafeDisposeAsync(candidate, suppressDefaultLogging).ConfigureAwait(false);
+
+                    if (!suppressDefaultLogging && isRestartIteration && IsTransientBindConflict(ex))
+                    {
+                        Console.Error.WriteLine(
+                            $"Host restart failed to re-bind listener ports after {effectiveBindMaxRetries + 1} attempt(s) ({ex.GetType().Name}).");
+                    }
+
                     throw;
                 }
             }
@@ -115,10 +130,12 @@ public static class MuaraServerRunner
             finally
             {
                 coordinator.DetachLifetime(app.Lifetime);
-                await SafeDisposeAsync(app).ConfigureAwait(false);
+                await SafeDisposeAsync(app, suppressDefaultLogging).ConfigureAwait(false);
             }
 
-            if (cancellationToken.IsCancellationRequested || !coordinator.ConsumeRestartRequested())
+            if (cancellationToken.IsCancellationRequested ||
+                coordinator.IsProcessShuttingDown ||
+                !coordinator.ConsumeRestartRequested())
             {
                 return 0;
             }
@@ -171,15 +188,18 @@ public static class MuaraServerRunner
         await OAuthClientBootstrap.EnsureDefaultClientAsync(dbContextFactory, ct).ConfigureAwait(false);
     }
 
-    private static async ValueTask SafeDisposeAsync(WebApplication app)
+    private static async ValueTask SafeDisposeAsync(WebApplication app, bool suppressDefaultLogging = false)
     {
         try
         {
             await app.DisposeAsync().ConfigureAwait(false);
         }
-        catch
+        catch (Exception ex)
         {
-            // Best-effort cleanup on failed or completed host instance.
+            if (!suppressDefaultLogging)
+            {
+                Console.Error.WriteLine($"Host dispose warning ({ex.GetType().Name}).");
+            }
         }
     }
 }

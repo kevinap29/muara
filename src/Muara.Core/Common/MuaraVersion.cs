@@ -4,7 +4,7 @@ namespace Muara.Core.Common;
 
 public static class MuaraVersion
 {
-    public const string FallbackVersion = "0.3.1";
+    public const string FallbackVersion = "0.3.2";
 
     public static string Current { get; } = ResolveVersion();
 

@@ -6,6 +6,7 @@ using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Options;
 using ModelContextProtocol;
 using ModelContextProtocol.Protocol;
@@ -222,6 +223,25 @@ public static class PublicMcpEndpoints
             SseKeepaliveResponseBodyFeature? keepaliveFeature = null;
             if (HttpMethods.IsGet(context.Request.Method))
             {
+                var getRateLimiter = context.RequestServices.GetService<McpGetRateLimiter>();
+                if (getRateLimiter is not null)
+                {
+                    var ipKey = ClientIpResolver.ResolveClientIpKey(context, options.Host);
+                    if (!getRateLimiter.TryReserveAttempt(ipKey, out var retryAfterSeconds))
+                    {
+                        context.Response.Headers.RetryAfter = retryAfterSeconds.ToString(CultureInfo.InvariantCulture);
+                        context.Response.StatusCode = StatusCodes.Status429TooManyRequests;
+                        await context.Response.WriteAsJsonAsync(
+                            new
+                            {
+                                errorCode = ServerConstants.ErrorCodes.RateLimited,
+                                message = $"Too many MCP SSE reconnect requests. Retry in {retryAfterSeconds}s."
+                            },
+                            context.RequestAborted).ConfigureAwait(false);
+                        return;
+                    }
+                }
+
                 context.Response.OnStarting(static state =>
                 {
                     var httpContext = (HttpContext)state;
@@ -239,9 +259,11 @@ public static class PublicMcpEndpoints
                 if (originalBodyFeature is not null)
                 {
                     // SDK 1.4.2 flushes 200 text/event-stream headers on GET /mcp without initial body bytes,
-                    // which stalls reverse proxies (e.g., Cloudflare Tunnel). Emit a single SSE comment strictly
-                    // after StartAsync commits a 200 text/event-stream response, before any events are written.
-                    keepaliveFeature = new SseKeepaliveResponseBodyFeature(originalBodyFeature, context);
+                    // which stalls reverse proxies (e.g., Cloudflare Tunnel). Emit an initial SSE comment
+                    // plus periodic 20s heartbeats strictly while a 200 text/event-stream response is open.
+                    var appStopping = context.RequestServices.GetService<IHostApplicationLifetime>()?.ApplicationStopping
+                        ?? CancellationToken.None;
+                    keepaliveFeature = new SseKeepaliveResponseBodyFeature(originalBodyFeature, context, appStopping);
                     context.Features.Set<IHttpResponseBodyFeature>(keepaliveFeature);
                 }
             }
@@ -257,7 +279,10 @@ public static class PublicMcpEndpoints
                     context.Features.Set<IHttpResponseBodyFeature>(originalBodyFeature);
                 }
 
-                keepaliveFeature?.Dispose();
+                if (keepaliveFeature is not null)
+                {
+                    await keepaliveFeature.DisposeAsync().ConfigureAwait(false);
+                }
             }
 
             if (HttpMethods.IsDelete(context.Request.Method))
@@ -266,6 +291,7 @@ public static class PublicMcpEndpoints
                     context.Response.StatusCode is >= 200 and < 300)
                 {
                     sessionRegistry.Unregister(requestSessionId);
+                    context.RequestServices.GetService<BoundedSseEventStreamStore>()?.RemoveSession(requestSessionId);
                 }
             }
             else if (context.Response.Headers.TryGetValue(ServerConstants.McpSessionIdHeaderName, out var respSessionValues))
@@ -396,52 +422,249 @@ public static class PublicMcpEndpoints
     }
 
     private static readonly ReadOnlyMemory<byte> SseKeepaliveFrame = ": ok\n\n"u8.ToArray();
+    private static readonly ReadOnlyMemory<byte> SseHeartbeatFrame = ": keepalive\n\n"u8.ToArray();
 
     private static bool IsEventStreamResponse(HttpResponse response) =>
         response.StatusCode == StatusCodes.Status200OK &&
         response.ContentType?.StartsWith("text/event-stream", StringComparison.OrdinalIgnoreCase) == true;
 
-    internal sealed class SseKeepaliveResponseBodyFeature(
-        IHttpResponseBodyFeature inner,
-        HttpContext httpContext) : IHttpResponseBodyFeature, IDisposable
+    internal sealed class SseKeepaliveResponseBodyFeature : IHttpResponseBodyFeature, IAsyncDisposable, IDisposable
     {
+        private readonly IHttpResponseBodyFeature _inner;
+        private readonly HttpContext _httpContext;
+        private readonly CancellationToken _applicationStopping;
+        private readonly TimeSpan _heartbeatInterval;
         private readonly SemaphoreSlim _writeGate = new(1, 1);
+        private readonly CancellationTokenSource _stopCts = new();
+
+        private CancellationTokenSource? _linkedHeartbeatCts;
+        private Task? _heartbeatTask;
         private int _keepaliveSent;
+        private int _heartbeatStarted;
         private int _hasBodyBytes;
+        private int _usedStream;
+        private int _writerBorrowed;
+        private long _pendingPipeBytes;
+        private int _completed;
         private int _disposed;
         private KeepaliveStream? _stream;
         private KeepalivePipeWriter? _writer;
 
-        public Stream Stream => _stream ??= new KeepaliveStream(this, inner.Stream);
-        public System.IO.Pipelines.PipeWriter Writer => _writer ??= new KeepalivePipeWriter(this, inner.Writer);
+        public SseKeepaliveResponseBodyFeature(
+            IHttpResponseBodyFeature inner,
+            HttpContext httpContext,
+            CancellationToken applicationStopping = default,
+            TimeSpan? heartbeatInterval = null)
+        {
+            _inner = inner;
+            _httpContext = httpContext;
+            _applicationStopping = applicationStopping;
+            _heartbeatInterval = heartbeatInterval ?? TimeSpan.FromSeconds(ServerConstants.PublicMcpSseHeartbeatSeconds);
+        }
 
-        public void DisableBuffering() => inner.DisableBuffering();
+        public Stream Stream => _stream ??= new KeepaliveStream(this, _inner.Stream);
+        public System.IO.Pipelines.PipeWriter Writer => _writer ??= new KeepalivePipeWriter(this, _inner.Writer);
+
+        public void DisableBuffering() => _inner.DisableBuffering();
 
         public async Task StartAsync(CancellationToken cancellationToken = default)
         {
-            await inner.StartAsync(cancellationToken).ConfigureAwait(false);
+            await _inner.StartAsync(cancellationToken).ConfigureAwait(false);
             await TryWriteKeepaliveViaWriterAsync(cancellationToken).ConfigureAwait(false);
+            EnsureHeartbeatStarted();
         }
 
         public Task SendFileAsync(string path, long offset, long? count, CancellationToken cancellationToken = default) =>
-            inner.SendFileAsync(path, offset, count, cancellationToken);
+            _inner.SendFileAsync(path, offset, count, cancellationToken);
 
-        public Task CompleteAsync() => inner.CompleteAsync();
+        public async Task CompleteAsync()
+        {
+            Volatile.Write(ref _completed, 1);
+            await StopHeartbeatAsync().ConfigureAwait(false);
+            await _inner.CompleteAsync().ConfigureAwait(false);
+        }
 
         public void Dispose()
         {
-            if (Interlocked.Exchange(ref _disposed, 1) == 0)
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
             {
-                _writeGate.Dispose();
+                return;
+            }
+
+            Volatile.Write(ref _completed, 1);
+            try
+            {
+                _stopCts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+                // Already disposed.
+            }
+
+            var task = Volatile.Read(ref _heartbeatTask);
+            if (task is not null)
+            {
+                try
+                {
+                    task.Wait(TimeSpan.FromSeconds(2));
+                }
+                catch
+                {
+                    // Best-effort sync drain on cancellation/disconnect.
+                }
+            }
+
+            _linkedHeartbeatCts?.Dispose();
+            _stopCts.Dispose();
+            _writeGate.Dispose();
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            {
+                return;
+            }
+
+            Volatile.Write(ref _completed, 1);
+            await StopHeartbeatAsync().ConfigureAwait(false);
+            _linkedHeartbeatCts?.Dispose();
+            _stopCts.Dispose();
+            _writeGate.Dispose();
+        }
+
+        private async Task StopHeartbeatAsync()
+        {
+            try
+            {
+                await _stopCts.CancelAsync().ConfigureAwait(false);
+            }
+            catch (ObjectDisposedException)
+            {
+                // Already disposed.
+            }
+
+            var task = Volatile.Read(ref _heartbeatTask);
+            if (task is not null)
+            {
+                try
+                {
+                    await task.ConfigureAwait(false);
+                }
+                catch
+                {
+                    // Expected on cancellation or aborted client connection.
+                }
             }
         }
 
-        private bool ShouldEmitKeepalive() =>
+        private bool ShouldEmitInitialKeepalive() =>
             Volatile.Read(ref _disposed) == 0 &&
+            Volatile.Read(ref _completed) == 0 &&
             Volatile.Read(ref _hasBodyBytes) == 0 &&
-            httpContext.Response.HasStarted &&
-            IsEventStreamResponse(httpContext.Response) &&
+            _httpContext.Response.HasStarted &&
+            IsEventStreamResponse(_httpContext.Response) &&
             Interlocked.Exchange(ref _keepaliveSent, 1) == 0;
+
+        private void EnsureHeartbeatStarted()
+        {
+            if (_heartbeatInterval <= TimeSpan.Zero ||
+                Volatile.Read(ref _disposed) != 0 ||
+                Volatile.Read(ref _completed) != 0 ||
+                !_httpContext.Response.HasStarted ||
+                !IsEventStreamResponse(_httpContext.Response))
+            {
+                return;
+            }
+
+            if (Interlocked.Exchange(ref _heartbeatStarted, 1) != 0)
+            {
+                return;
+            }
+
+            try
+            {
+                _linkedHeartbeatCts = CancellationTokenSource.CreateLinkedTokenSource(
+                    _httpContext.RequestAborted,
+                    _applicationStopping,
+                    _stopCts.Token);
+                var token = _linkedHeartbeatCts.Token;
+                _heartbeatTask = Task.Run(() => RunPeriodicHeartbeatAsync(token), CancellationToken.None);
+            }
+            catch (ObjectDisposedException)
+            {
+                // Feature was disposed concurrently right after response start.
+            }
+        }
+
+        private async Task RunPeriodicHeartbeatAsync(CancellationToken ct)
+        {
+            using var timer = new PeriodicTimer(_heartbeatInterval);
+            try
+            {
+                while (await timer.WaitForNextTickAsync(ct).ConfigureAwait(false))
+                {
+                    if (Volatile.Read(ref _disposed) != 0 ||
+                        Volatile.Read(ref _completed) != 0 ||
+                        ct.IsCancellationRequested)
+                    {
+                        break;
+                    }
+
+                    if (!await TryEnterWriteGateAsync(ct).ConfigureAwait(false))
+                    {
+                        break;
+                    }
+
+                    try
+                    {
+                        if (Volatile.Read(ref _disposed) != 0 ||
+                            Volatile.Read(ref _completed) != 0 ||
+                            !_httpContext.Response.HasStarted ||
+                            !IsEventStreamResponse(_httpContext.Response))
+                        {
+                            break;
+                        }
+
+                        // Never interleave a heartbeat while PipeWriter has a borrowed buffer or unflushed bytes.
+                        if (Volatile.Read(ref _writerBorrowed) != 0 ||
+                            Interlocked.Read(ref _pendingPipeBytes) > 0 ||
+                            (_inner.Writer.CanGetUnflushedBytes && _inner.Writer.UnflushedBytes > 0))
+                        {
+                            continue;
+                        }
+
+                        _inner.DisableBuffering();
+                        if (Volatile.Read(ref _usedStream) != 0)
+                        {
+                            await _inner.Stream.WriteAsync(SseHeartbeatFrame, ct).ConfigureAwait(false);
+                            await _inner.Stream.FlushAsync(ct).ConfigureAwait(false);
+                        }
+                        else
+                        {
+                            await _inner.Writer.WriteAsync(SseHeartbeatFrame, ct).ConfigureAwait(false);
+                            await _inner.Writer.FlushAsync(ct).ConfigureAwait(false);
+                        }
+                    }
+                    finally
+                    {
+                        ReleaseWriteGate();
+                    }
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                // Clean exit on RequestAborted, ApplicationStopping, or DisposeAsync.
+            }
+            catch (ObjectDisposedException)
+            {
+                // Underlying connection/body feature already closed.
+            }
+            catch (IOException)
+            {
+                // Client disconnected mid-heartbeat.
+            }
+        }
 
         private async ValueTask<bool> TryEnterWriteGateAsync(CancellationToken ct)
         {
@@ -453,6 +676,30 @@ public static class PublicMcpEndpoints
             try
             {
                 await _writeGate.WaitAsync(ct).ConfigureAwait(false);
+                if (Volatile.Read(ref _disposed) != 0)
+                {
+                    ReleaseWriteGate();
+                    return false;
+                }
+
+                return true;
+            }
+            catch (ObjectDisposedException)
+            {
+                return false;
+            }
+        }
+
+        private bool TryEnterWriteGateSync()
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return false;
+            }
+
+            try
+            {
+                _writeGate.Wait();
                 if (Volatile.Read(ref _disposed) != 0)
                 {
                     ReleaseWriteGate();
@@ -481,26 +728,26 @@ public static class PublicMcpEndpoints
 
         private async Task WriteKeepaliveViaStreamLockedAsync(CancellationToken ct)
         {
-            if (!ShouldEmitKeepalive())
+            if (!ShouldEmitInitialKeepalive())
             {
                 return;
             }
 
-            inner.DisableBuffering();
-            await inner.Stream.WriteAsync(SseKeepaliveFrame, ct).ConfigureAwait(false);
-            await inner.Stream.FlushAsync(ct).ConfigureAwait(false);
+            _inner.DisableBuffering();
+            await _inner.Stream.WriteAsync(SseKeepaliveFrame, ct).ConfigureAwait(false);
+            await _inner.Stream.FlushAsync(ct).ConfigureAwait(false);
         }
 
         private async Task WriteKeepaliveViaWriterLockedAsync(CancellationToken ct)
         {
-            if (!ShouldEmitKeepalive())
+            if (!ShouldEmitInitialKeepalive())
             {
                 return;
             }
 
-            inner.DisableBuffering();
-            await inner.Writer.WriteAsync(SseKeepaliveFrame, ct).ConfigureAwait(false);
-            await inner.Writer.FlushAsync(ct).ConfigureAwait(false);
+            _inner.DisableBuffering();
+            await _inner.Writer.WriteAsync(SseKeepaliveFrame, ct).ConfigureAwait(false);
+            await _inner.Writer.FlushAsync(ct).ConfigureAwait(false);
         }
 
         private async Task TryWriteKeepaliveViaWriterAsync(CancellationToken ct)
@@ -534,10 +781,28 @@ public static class PublicMcpEndpoints
                 set => innerStream.Position = value;
             }
 
-            public override void Flush() => innerStream.Flush();
+            public override void Flush()
+            {
+                Volatile.Write(ref owner._usedStream, 1);
+                if (!owner.TryEnterWriteGateSync())
+                {
+                    innerStream.Flush();
+                    return;
+                }
+
+                try
+                {
+                    innerStream.Flush();
+                }
+                finally
+                {
+                    owner.ReleaseWriteGate();
+                }
+            }
 
             public override async Task FlushAsync(CancellationToken cancellationToken)
             {
+                Volatile.Write(ref owner._usedStream, 1);
                 if (!await owner.TryEnterWriteGateAsync(cancellationToken).ConfigureAwait(false))
                 {
                     await innerStream.FlushAsync(cancellationToken).ConfigureAwait(false);
@@ -553,30 +818,71 @@ public static class PublicMcpEndpoints
                 {
                     owner.ReleaseWriteGate();
                 }
+
+                owner.EnsureHeartbeatStarted();
             }
 
             public override void Write(byte[] buffer, int offset, int count)
             {
-                if (count > 0)
+                Volatile.Write(ref owner._usedStream, 1);
+                if (!owner.TryEnterWriteGateSync())
                 {
-                    Volatile.Write(ref owner._hasBodyBytes, 1);
+                    if (count > 0)
+                    {
+                        Volatile.Write(ref owner._hasBodyBytes, 1);
+                    }
+
+                    innerStream.Write(buffer, offset, count);
+                    return;
                 }
 
-                innerStream.Write(buffer, offset, count);
+                try
+                {
+                    if (count > 0)
+                    {
+                        Volatile.Write(ref owner._hasBodyBytes, 1);
+                    }
+
+                    innerStream.Write(buffer, offset, count);
+                }
+                finally
+                {
+                    owner.ReleaseWriteGate();
+                }
             }
 
             public override void Write(ReadOnlySpan<byte> buffer)
             {
-                if (!buffer.IsEmpty)
+                Volatile.Write(ref owner._usedStream, 1);
+                if (!owner.TryEnterWriteGateSync())
                 {
-                    Volatile.Write(ref owner._hasBodyBytes, 1);
+                    if (!buffer.IsEmpty)
+                    {
+                        Volatile.Write(ref owner._hasBodyBytes, 1);
+                    }
+
+                    innerStream.Write(buffer);
+                    return;
                 }
 
-                innerStream.Write(buffer);
+                try
+                {
+                    if (!buffer.IsEmpty)
+                    {
+                        Volatile.Write(ref owner._hasBodyBytes, 1);
+                    }
+
+                    innerStream.Write(buffer);
+                }
+                finally
+                {
+                    owner.ReleaseWriteGate();
+                }
             }
 
             public override async Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
             {
+                Volatile.Write(ref owner._usedStream, 1);
                 if (!await owner.TryEnterWriteGateAsync(cancellationToken).ConfigureAwait(false))
                 {
                     if (count > 0)
@@ -601,10 +907,13 @@ public static class PublicMcpEndpoints
                 {
                     owner.ReleaseWriteGate();
                 }
+
+                owner.EnsureHeartbeatStarted();
             }
 
             public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
             {
+                Volatile.Write(ref owner._usedStream, 1);
                 if (!await owner.TryEnterWriteGateAsync(cancellationToken).ConfigureAwait(false))
                 {
                     if (!buffer.IsEmpty)
@@ -629,6 +938,8 @@ public static class PublicMcpEndpoints
                 {
                     owner.ReleaseWriteGate();
                 }
+
+                owner.EnsureHeartbeatStarted();
             }
 
             public override int Read(byte[] buffer, int offset, int count) => innerStream.Read(buffer, offset, count);
@@ -640,36 +951,70 @@ public static class PublicMcpEndpoints
             SseKeepaliveResponseBodyFeature owner,
             System.IO.Pipelines.PipeWriter innerWriter) : System.IO.Pipelines.PipeWriter
         {
-            public override bool CanGetUnflushedBytes => innerWriter.CanGetUnflushedBytes;
-            public override long UnflushedBytes => innerWriter.UnflushedBytes;
+            public override bool CanGetUnflushedBytes => true;
+            public override long UnflushedBytes =>
+                innerWriter.CanGetUnflushedBytes
+                    ? Math.Max(innerWriter.UnflushedBytes, Interlocked.Read(ref owner._pendingPipeBytes))
+                    : Interlocked.Read(ref owner._pendingPipeBytes);
 
             public override void Advance(int bytes)
             {
                 if (bytes > 0)
                 {
                     Volatile.Write(ref owner._hasBodyBytes, 1);
+                    Interlocked.Add(ref owner._pendingPipeBytes, bytes);
                 }
 
                 innerWriter.Advance(bytes);
             }
 
-            public override Memory<byte> GetMemory(int sizeHint = 0) => innerWriter.GetMemory(sizeHint);
-            public override Span<byte> GetSpan(int sizeHint = 0) => innerWriter.GetSpan(sizeHint);
+            public override Memory<byte> GetMemory(int sizeHint = 0)
+            {
+                Volatile.Write(ref owner._writerBorrowed, 1);
+                return innerWriter.GetMemory(sizeHint);
+            }
+
+            public override Span<byte> GetSpan(int sizeHint = 0)
+            {
+                Volatile.Write(ref owner._writerBorrowed, 1);
+                return innerWriter.GetSpan(sizeHint);
+            }
+
             public override void CancelPendingFlush() => innerWriter.CancelPendingFlush();
-            public override void Complete(Exception? exception = null) => innerWriter.Complete(exception);
-            public override ValueTask CompleteAsync(Exception? exception = null) => innerWriter.CompleteAsync(exception);
+
+            public override void Complete(Exception? exception = null)
+            {
+                Volatile.Write(ref owner._completed, 1);
+                Volatile.Write(ref owner._writerBorrowed, 0);
+                Interlocked.Exchange(ref owner._pendingPipeBytes, 0);
+                innerWriter.Complete(exception);
+            }
+
+            public override ValueTask CompleteAsync(Exception? exception = null)
+            {
+                Volatile.Write(ref owner._completed, 1);
+                Volatile.Write(ref owner._writerBorrowed, 0);
+                Interlocked.Exchange(ref owner._pendingPipeBytes, 0);
+                return innerWriter.CompleteAsync(exception);
+            }
 
             public override async ValueTask<System.IO.Pipelines.FlushResult> FlushAsync(CancellationToken cancellationToken = default)
             {
                 if (!await owner.TryEnterWriteGateAsync(cancellationToken).ConfigureAwait(false))
                 {
-                    return await innerWriter.FlushAsync(cancellationToken).ConfigureAwait(false);
+                    var fallback = await innerWriter.FlushAsync(cancellationToken).ConfigureAwait(false);
+                    Interlocked.Exchange(ref owner._pendingPipeBytes, 0);
+                    Volatile.Write(ref owner._writerBorrowed, 0);
+                    return fallback;
                 }
 
                 try
                 {
                     var result = await innerWriter.FlushAsync(cancellationToken).ConfigureAwait(false);
+                    Interlocked.Exchange(ref owner._pendingPipeBytes, 0);
+                    Volatile.Write(ref owner._writerBorrowed, 0);
                     await owner.WriteKeepaliveViaWriterLockedAsync(cancellationToken).ConfigureAwait(false);
+                    owner.EnsureHeartbeatStarted();
                     return result;
                 }
                 finally
@@ -699,7 +1044,11 @@ public static class PublicMcpEndpoints
                         Volatile.Write(ref owner._hasBodyBytes, 1);
                     }
 
-                    return await innerWriter.WriteAsync(source, cancellationToken).ConfigureAwait(false);
+                    var result = await innerWriter.WriteAsync(source, cancellationToken).ConfigureAwait(false);
+                    Interlocked.Exchange(ref owner._pendingPipeBytes, 0);
+                    Volatile.Write(ref owner._writerBorrowed, 0);
+                    owner.EnsureHeartbeatStarted();
+                    return result;
                 }
                 finally
                 {

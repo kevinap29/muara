@@ -36,6 +36,13 @@ public static partial class ServerConstants
     public const int SystemRestartFlushDelayMs = 250;
     public const int SystemRestartBindMaxRetries = 5;
     public const int SystemRestartBindRetryDelayMs = 250;
+    public const int HostShutdownTimeoutSeconds = 8;
+    public const int PublicMcpSseHeartbeatSeconds = 20;
+    public const int PublicMcpGetRateLimitPerMinute = 60;
+    public const int SseStoreMaxStreams = 128;
+    public const int SseStoreMaxEventsPerStream = 64;
+    public const int SseStoreMaxBytesPerEvent = 64 * 1024;
+    public const int SseStoreEventTtlMinutes = 15;
     public const string SystemRestartToolName = "system.restart";
     public static readonly TimeSpan DefaultSessionIdleTimeout = TimeSpan.FromMinutes(30);
     public const int DefaultMaxIdleSessionCount = 200;

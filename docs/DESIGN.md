@@ -47,13 +47,13 @@ Production dashboard is **strictly dark-only** (`color-scheme: dark`). Prototype
 - **Active Nav Item:** Neutral elevated fill + `2px` left Electric Sky bar (`#0EA5E9`) — avoid loud full-blue pills in sidebar.
 - **Top Header:** Sticky `h-16`, `bg-[#09090B]/95 backdrop-blur-sm border-b #27272a`, left title + 1-line muted description, right compact `Refresh Upstreams` button. Mobile shows hamburger button (`lg:hidden`) + `Live` pill.
 - **Content Width:** `max-w-7xl mx-auto px-4 py-6 sm:px-6 lg:px-8`.
-- **Navigation Order (v0.3.0):** `Overview`, `Upstreams`, `Profiles`, `Auth & Connectors`, `Live Audit`, `Settings`.
+- **Navigation Order (`v0.3.2`):** `Overview`, `Upstreams`, `Profiles`, `Auth & Connectors`, `Live Audit`, `Settings`.
 - **Bottom Sidebar Footer:** `Event stream` (`Live` dot), `Version` (matches `MuaraVersion.Current`), `Sign out` button.
 
 ## 5. Components & Interaction Rules
 - **Cards:** Single flat card (`rounded-xl border border-[#27272A] bg-surface`). Avoid card-inside-card nesting unless rendering a code/mono preview box or expandable row detail.
 - **Badges / Pills:** Max `1` status dot per row; `rounded-full` compact `text-[10px]`/`text-[11px]` `font-mono`. Never stack redundant pills for the same state.
-- **Source & Mutability Badges (`Settings`):** `default` (zinc), `env` (amber), `db` (sky), `env-only` (locked zinc + lock icon), `Restart required` (amber).
+- **Source & Mutability Badges (`Settings`):** `default` (zinc), `env` (amber), `db` (sky), `file` (locked zinc + lock icon for auto-generated `/data/master.key`), `env-only` (locked zinc + lock icon), `Restart required` (amber).
 - **Forms & Dialogs:** Native `<dialog>` in Svelte 5 with `{@attach}` lifecycle; `rounded-xl border border-[#3F3F46] bg-surface`, backdrop blur, `Escape` closes, explicit `Cancel` + primary action.
 - **Toasts:** Bottom-right `fixed bottom-4 right-4 z-50 max-w-[calc(100vw-2rem)]` so messages never clip horizontally on narrow viewports.
 - **Tables:** Horizontal overflow wrapper (`overflow-x-auto muara-scroll`) inside card frame; `whitespace-nowrap` on timestamps, decisions, and durations.
@@ -62,5 +62,5 @@ Production dashboard is **strictly dark-only** (`color-scheme: dark`). Prototype
 - **Single Living Prototype (MANDATORY):** Maintain **one** canonical prototype file at **`_prototypes/dashboard.html`** and evolve it in place across versions. Never create fragmented per-version or "delta-only" prototype files that drop existing tabs, columns, or controls.
 - **Mobile Breakpoint (`< 1024px`):** Hide desktop sidebar, show top-left hamburger opening slide-over drawer (`role="dialog" aria-modal="true"`), stack form/setting rows vertically (`flex-col sm:flex-row`).
 - **Prototype `Mobile Preview` Toggle Trap (MANDATORY):** Never simulate mobile by only wrapping the page in `max-w-[390px]` — Tailwind `lg:` media queries read the real browser window width, keeping the `w-64` desktop sidebar open and crushing content into `~134px`. Instead, toggle an explicit `.proto-mobile` class on the root shell that CSS-overrides sidebar visibility, hamburger display, drawer positioning, padding, and horizontal stacking inside the `390px` frame (or render inside a `390px` `<iframe srcdoc>`).
-- **Real Defaults Only:** Prototypes must mirror actual backend defaults from `src/Muara.Core/Common/MuaraOptions.cs` (e.g., `CircuitBreakerFailureThreshold = 2`, `CircuitBreakerCooldownSeconds = 15`, `AdminSessionTtlHours = 12`, `DcrRateLimitPerMinute = 5`, `StdioShutdownTimeoutSeconds = 1..10`) and safe API representations (`"configured"` / `"missing"`, never fake crypto labels).
+- **Real Defaults Only:** Prototypes must mirror actual backend defaults from `src/Muara.Core/Common/MuaraOptions.cs` (e.g., `CircuitBreakerFailureThreshold = 2`, `CircuitBreakerCooldownSeconds = 15`, `AdminSessionTtlHours = 12`, `DcrRateLimitPerMinute = 5`, `StdioShutdownTimeoutSeconds = 1..10`) and safe API representations (`"configured (env)"` / `"configured (file)"` / `"configured"` / `"missing"`, never fake crypto labels).
 - **Zero Untrusted HTML:** No `{@html}` in Svelte 5, no `innerHTML` with dynamic data in prototypes.

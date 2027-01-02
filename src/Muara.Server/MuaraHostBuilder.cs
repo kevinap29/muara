@@ -4,10 +4,12 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using ModelContextProtocol.AspNetCore;
 using ModelContextProtocol.Protocol;
+using ModelContextProtocol.Server;
 using Muara.Core;
 using Muara.Core.Common;
 using Muara.Proxy;
@@ -58,6 +60,8 @@ public static class MuaraHostBuilder
             serverOptions.Listen(adminIp, startupOptions.Host.AdminPort);
         });
 
+        builder.Services.Configure<Microsoft.Extensions.Hosting.HostOptions>(opts =>
+            opts.ShutdownTimeout = TimeSpan.FromSeconds(ServerConstants.HostShutdownTimeoutSeconds));
         builder.Services.Configure<ForwardedHeadersOptions>(opts =>
             ClientIpResolver.ConfigureForwardedHeaders(opts, startupOptions.Host.TrustedProxyNetworks));
         builder.Services.AddMuaraCore(builder.Configuration, configureOverride);
@@ -82,7 +86,7 @@ public static class MuaraHostBuilder
             .WithCallToolHandler(PublicMcpEndpoints.HandleCallToolAsync);
 
         builder.Services.AddOptions<HttpServerTransportOptions>()
-            .Configure<IGatewaySettingsProvider>((opts, settingsProvider) =>
+            .Configure<IGatewaySettingsProvider, ISseEventStreamStore>((opts, settingsProvider, eventStreamStore) =>
             {
                 if (settingsProvider is GatewaySettingsProvider concrete)
                 {
@@ -92,6 +96,7 @@ public static class MuaraHostBuilder
                 var snap = settingsProvider.Current;
                 opts.IdleTimeout = TimeSpan.FromMinutes(snap.BootSessionIdleMinutes);
                 opts.MaxIdleSessionCount = snap.BootMaxIdleSessionCount;
+                opts.EventStreamStore = eventStreamStore;
             });
 
         var app = builder.Build();
@@ -101,6 +106,7 @@ public static class MuaraHostBuilder
         boundPorts.PublicPort = startupOptions.Host.PublicPort;
         boundPorts.AdminPort = startupOptions.Host.AdminPort;
         app.Lifetime.ApplicationStarted.Register(() => UpdateBoundPorts(app, publicIp, startupOptions.Host.PublicPort, adminIp, startupOptions.Host.AdminPort));
+        app.Lifetime.ApplicationStopping.Register(() => app.Services.GetRequiredService<AdminEventBroadcaster>().Dispose());
 
         // Exact middleware order: capture direct TCP peer -> optional ForwardedHeaders -> dual-port isolation -> auth -> endpoints.
         app.Use(async (context, next) =>

@@ -446,6 +446,7 @@ public static class AdminEndpoints
         return Results.Ok(new
         {
             version = MuaraVersion.Current,
+            bootId = boundPorts.BootId,
             uptimeSeconds,
             publicPort = boundPorts.PublicPort > 0 ? boundPorts.PublicPort : opts.Host.PublicPort,
             adminPort = boundPorts.AdminPort > 0 ? boundPorts.AdminPort : opts.Host.AdminPort,
@@ -535,40 +536,68 @@ public static class AdminEndpoints
 
     private static async Task<IResult> HandleSystemRestartAsync(
         HttpContext context,
+        BoundPortsState boundPorts,
         ServerRestartCoordinator restartCoordinator,
         IAuditLogWriter auditLogWriter,
         CancellationToken ct)
     {
-        if (!restartCoordinator.TryReserveRestart(out var retryAfterSeconds, out var restartAfterMs))
+        var reservation = restartCoordinator.ReserveRestart();
+        switch (reservation.Outcome)
         {
-            context.Response.Headers.RetryAfter = retryAfterSeconds.ToString(CultureInfo.InvariantCulture);
-            return ErrorResult(
-                StatusCodes.Status429TooManyRequests,
-                ServerConstants.ErrorCodes.RateLimited,
-                $"Restart cooldown active. Retry in {retryAfterSeconds}s.");
+            case RestartReservationOutcome.AlreadyInProgress:
+                return ErrorResult(
+                    StatusCodes.Status409Conflict,
+                    MuaraConstants.ErrorCodes.Conflict,
+                    "A host restart is already in progress.");
+
+            case RestartReservationOutcome.ShuttingDown:
+                return ErrorResult(
+                    StatusCodes.Status409Conflict,
+                    MuaraConstants.ErrorCodes.Conflict,
+                    "Muara is shutting down.");
+
+            case RestartReservationOutcome.CooldownActive:
+                context.Response.Headers.RetryAfter = reservation.RetryAfterSeconds.ToString(CultureInfo.InvariantCulture);
+                return ErrorResult(
+                    StatusCodes.Status429TooManyRequests,
+                    ServerConstants.ErrorCodes.RateLimited,
+                    $"Restart cooldown active. Retry in {reservation.RetryAfterSeconds}s.");
         }
 
-        await auditLogWriter.WriteAsync(new AuditLogEntry(
-            context.TraceIdentifier,
-            ServerConstants.ActorTypes.Admin,
-            ProfileSlug: null,
-            UpstreamSlug: null,
-            ToolName: ServerConstants.SystemRestartToolName,
-            ServerConstants.Decisions.Allow,
-            ErrorCode: null,
-            DurationMs: 0,
-            Summary: "In-process host restart requested by Admin Console.",
-            ClientId: null,
-            ActorName: "Admin Console"), ct).ConfigureAwait(false);
+        try
+        {
+            await auditLogWriter.WriteAsync(new AuditLogEntry(
+                context.TraceIdentifier,
+                ServerConstants.ActorTypes.Admin,
+                ProfileSlug: null,
+                UpstreamSlug: null,
+                ToolName: ServerConstants.SystemRestartToolName,
+                ServerConstants.Decisions.Allow,
+                ErrorCode: null,
+                DurationMs: 0,
+                Summary: "In-process host restart requested by Admin Console.",
+                ClientId: null,
+                ActorName: "Admin Console"), ct).ConfigureAwait(false);
+        }
+        catch
+        {
+            restartCoordinator.ReleaseReservedRestart();
+            throw;
+        }
 
-        restartCoordinator.ScheduleHostStop();
+        context.Response.OnCompleted(() =>
+        {
+            restartCoordinator.ScheduleHostStop();
+            return Task.CompletedTask;
+        });
 
         return Results.Accepted(
             uri: null,
             value: new
             {
                 status = "restarting",
-                restartAfterMs
+                restartAfterMs = reservation.RestartAfterMs,
+                previousBootId = boundPorts.BootId
             });
     }
 

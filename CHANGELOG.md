@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.2] - 2027-01-02
+
+### Added
+- **MCP `GET /mcp` Periodic SSE Heartbeat & Bounded Resumability Store (`PublicMcpEndpoints.cs`, `BoundedSseEventStreamStore.cs`, `AuthRateLimiter.cs`, `MuaraHostBuilder.cs`):**
+  - Upgraded `SseKeepaliveResponseBodyFeature` to implement `IAsyncDisposable`, emit periodic `20s` `: keepalive\n\n` SSE heartbeats linked strictly to `HttpContext.RequestAborted` and `IHostApplicationLifetime.ApplicationStopping`, serialize synchronous `KeepaliveStream` writes/flushes under `_writeGate`, and track borrowed/unflushed `KeepalivePipeWriter` bytes so heartbeats never interleave mid-frame.
+  - Added `BoundedSseEventStreamStore` (`ISseEventStreamStore`) wired into `HttpServerTransportOptions.EventStreamStore` to support MCP `Last-Event-ID` resumability and priming events without `400` multiple-GET errors on Cloudflare/proxy idle drops, enforcing strict VPS 2 GB RAM caps (`128` streams, `64` events/stream, `64 KiB`/event, `15m` TTL, plus immediate cleanup on `DELETE /mcp`) alongside a dedicated `McpGetRateLimiter` (`60 req/min` per IPv6 `/64`).
+- **Deterministic Restart Handshake (`DualPortIsolationMiddleware.cs`, `AdminEndpoints.cs`, `console.svelte.ts`):**
+  - Added per-host `BoundPortsState.BootId`, exposed `bootId` on `GET /admin/api/overview` and `previousBootId` on `POST /admin/api/system/restart` (`202 Accepted`), and updated dashboard reconnect polling to require `overview.bootId !== previousBootId` (or observed disconnect) with a `30s` polling budget.
+
+### Fixed
+- **In-Process Host Reload Hardening (`Program.cs`, `MuaraServerRunner.cs`, `ServerRestartCoordinator.cs`, `AdminEndpoints.cs`, `MuaraHostBuilder.cs`):**
+  - Registered OS-aware `PosixSignalRegistration` (`SIGTERM`/`SIGINT`/`SIGQUIT`) calling `MarkProcessShuttingDown()` so termination signals during the `250ms` restart flush window exit cleanly without booting a new host (`--stdio` unaffected).
+  - Rolled back reserved restart slots via `ReleaseReservedRestart()` when `auditLogWriter.WriteAsync` is canceled or throws, preventing a permanently locked restart state.
+  - Separated `409 CONFLICT` (in-flight restart / shutting down) from `429 RATE_LIMITED` (cooldown active with `Retry-After`), scheduled host stop via `Response.OnCompleted`, lowered `HostOptions.ShutdownTimeout` to `8s`, hooked `AdminEventBroadcaster.Dispose()` on `ApplicationStopping`, and added safe exception-type logging on exhausted bind-retry / dispose warnings.
+- **`Security.MasterKey` Posture Hardening (`SettingsSlices.cs`):**
+  - Required `FileInfo.Length > 0` and wrapped file inspection in `try/catch` (`IOException` / `UnauthorizedAccessException` / `SecurityException`) so 0-byte or unreadable `master.key` files report `"missing"` without returning HTTP `500` on `GET /admin/api/settings`.
+- **Settings Dashboard Restart UX (`console.svelte.ts`, `SettingsTab.svelte`, `_prototypes/dashboard.html`):**
+  - Aborted in-flight `restartAbort` in `ConsoleStore.dispose()`, surfaced `Retry-After` seconds on `429` restart errors, disabled all remaining interactive controls (bool switches, redirect pattern chips/inputs, `Discard`) while `systemRestarting` is active, guarded `Restart Muara` while unsaved changes exist, and synced `_prototypes/dashboard.html`.
+
+### Changed
+- Bumped SemVer from `0.3.1` to `0.3.2` across code, `frontend/package*.json`, `deploy/`, `bug_report.yml`, and docs (`133/133` passing Release xUnit tests, `0` leaks; no DB migration, `PRAGMA user_version = 3`).
+
 ## [0.3.1] - 2027-01-02
 
 ### Added

@@ -333,3 +333,36 @@ public sealed class DcrRateLimiter
     public bool TryReserveAttempt(string ipKey, out int retryAfterSeconds) =>
         _inner.TryReserveAttempt(ipKey, out retryAfterSeconds);
 }
+
+/// <summary>
+/// Dedicated per-IP rate limiter for public <c>GET /mcp/{profile?}</c> SSE reconnects,
+/// compensating for the loss of HTTP/2 backpressure when <c>EventStreamStore</c> is enabled.
+/// </summary>
+public sealed class McpGetRateLimiter
+{
+    private readonly AuthRateLimiter _inner;
+
+    [ActivatorUtilitiesConstructor]
+    public McpGetRateLimiter()
+        : this(
+            maxRequestsPerWindow: ServerConstants.PublicMcpGetRateLimitPerMinute,
+            window: TimeSpan.FromSeconds(ServerConstants.RateLimitWindowSeconds),
+            maxBuckets: ServerConstants.MaxRateLimiterBuckets,
+            timeProvider: null)
+    {
+    }
+
+    public McpGetRateLimiter(
+        int maxRequestsPerWindow,
+        TimeSpan window,
+        int maxBuckets = ServerConstants.MaxRateLimiterBuckets,
+        TimeProvider? timeProvider = null)
+    {
+        _inner = new AuthRateLimiter(maxRequestsPerWindow, window, maxBuckets, timeProvider);
+    }
+
+    public int BucketCount => _inner.BucketCount;
+
+    public bool TryReserveAttempt(string ipKey, out int retryAfterSeconds) =>
+        _inner.TryReserveAttempt(ipKey, out retryAfterSeconds);
+}
