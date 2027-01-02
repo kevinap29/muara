@@ -66,6 +66,7 @@
   let patternDraftInput = $state('');
   let patternInputError = $state<string | null>(null);
   let sensitiveModalOpen = $state(false);
+  let restartModalOpen = $state(false);
 
   $effect(() => {
     return () => {
@@ -365,6 +366,21 @@
     sensitiveModalOpen = false;
   }
 
+  function openRestartModal(): void {
+    if (consoleStore.systemRestarting || consoleStore.settingsSaving) return;
+    restartModalOpen = true;
+  }
+
+  function closeRestartModal(): void {
+    if (consoleStore.systemRestarting) return;
+    restartModalOpen = false;
+  }
+
+  function confirmRestartGateway(): void {
+    restartModalOpen = false;
+    void consoleStore.restartGateway();
+  }
+
   function sourceBadgeClasses(source: SettingSource): string {
     if (source === 'db') {
       return 'border-accent bg-accent-soft/50 text-accent-bright';
@@ -445,7 +461,12 @@
       {/if}
     </div>
 
-    <div class="flex shrink-0 flex-col items-start gap-2 sm:flex-row sm:items-center lg:pt-0.5">
+    <div
+      class={[
+        'flex shrink-0 flex-col items-start gap-2 sm:flex-row lg:pt-0.5',
+        row.item.valueType === 'string_array' ? 'sm:items-start' : 'sm:items-center'
+      ]}
+    >
       {#if row.item.valueType === 'int'}
         <div class="flex items-center gap-2">
           <input
@@ -455,7 +476,7 @@
             value={row.numberInputValue}
             aria-label={row.label}
             aria-invalid={Boolean(row.rowError)}
-            disabled={consoleStore.settingsSaving}
+            disabled={consoleStore.settingsSaving || consoleStore.systemRestarting}
             oninput={(e) => handleNumberInput(row.item, e.currentTarget.value)}
             class={[
               'w-28 rounded-lg border bg-canvas px-3 py-1.5 font-mono text-xs text-ink tabular-nums focus:border-accent disabled:opacity-50',
@@ -566,7 +587,10 @@
 
       <button
         type="button"
-        disabled={!row.canReset || consoleStore.settingsSaving || consoleStore.settingsResettingKey !== null}
+        disabled={!row.canReset ||
+          consoleStore.settingsSaving ||
+          consoleStore.settingsResettingKey !== null ||
+          consoleStore.systemRestarting}
         title={row.canReset
           ? 'Reset DB override back to env or default value'
           : 'Reset is only available for DB-overridden values'}
@@ -665,7 +689,7 @@
           </button>
           <button
             type="button"
-            disabled={hasValidationErrors || consoleStore.settingsSaving}
+            disabled={hasValidationErrors || consoleStore.settingsSaving || consoleStore.systemRestarting}
             onclick={requestSave}
             class="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-accent px-3.5 py-1.5 text-xs font-semibold text-zinc-950 transition-colors hover:bg-accent-bright disabled:cursor-not-allowed disabled:opacity-50"
           >
@@ -677,25 +701,41 @@
     {/if}
 
     <!-- Pending Restart Banner -->
-    {#if settingsData.hasPendingRestart}
+    {#if settingsData.hasPendingRestart || consoleStore.systemRestarting}
       <div
         role="status"
         class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-700 bg-amber-950/40 px-4 py-3 text-xs text-amber-200"
       >
         <div class="flex items-start gap-2.5 sm:items-center">
-          <RotateCcw class="mt-0.5 h-4 w-4 shrink-0 text-amber-400 sm:mt-0" />
+          <RotateCcw
+            class={[
+              'mt-0.5 h-4 w-4 shrink-0 text-amber-400 sm:mt-0',
+              consoleStore.systemRestarting && 'animate-spin'
+            ]}
+          />
           <div>
-            <span class="font-semibold text-amber-100">Restart required for session limits. </span>
-            <span class="text-amber-200">
-              Saved transport session limits differ from startup boot values.
-            </span>
+            {#if consoleStore.systemRestarting}
+              <span class="font-semibold text-amber-100">Restarting Muara. </span>
+              <span class="text-amber-200">
+                {consoleStore.systemRestartPhase ?? 'Reloading gateway host in-process...'}
+              </span>
+            {:else}
+              <span class="font-semibold text-amber-100">Restart required for session limits. </span>
+              <span class="text-amber-200">
+                Saved transport session limits differ from startup boot values.
+              </span>
+            {/if}
           </div>
         </div>
-        <span
-          class="rounded-full border border-amber-700 bg-amber-950 px-2.5 py-0.5 font-mono text-[11px] font-medium text-amber-300"
+        <button
+          type="button"
+          disabled={consoleStore.systemRestarting || consoleStore.settingsSaving}
+          onclick={openRestartModal}
+          class="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-amber-500/70 bg-amber-400 px-3 py-1.5 text-xs font-semibold text-zinc-950 transition-colors hover:bg-amber-300 disabled:cursor-not-allowed disabled:opacity-60"
         >
-          pendingRestart
-        </span>
+          <RotateCcw class={['h-3.5 w-3.5', consoleStore.systemRestarting && 'animate-spin']} />
+          {consoleStore.systemRestarting ? 'Restarting...' : 'Restart Muara'}
+        </button>
       </div>
     {/if}
 
@@ -823,7 +863,7 @@
           <div class="min-w-0">
             <h2 class="text-sm font-semibold text-ink">Environment &amp; Read-Only Security</h2>
             <p class="text-xs text-ink-dim">
-              Bootstrap host bindings and security invariants configured via environment variables only. Secret material is never exposed.
+              Bootstrap host bindings and security invariants configured via environment variables or data-directory key file. Secret material is never exposed.
             </p>
           </div>
         </div>
@@ -863,7 +903,7 @@
                     class={[
                       'whitespace-nowrap px-5 py-2.5 font-mono text-xs tabular-nums',
                       row.presenceKey
-                        ? row.item.value === 'configured'
+                        ? row.item.value.startsWith('configured')
                           ? 'text-emerald-300'
                           : 'text-amber-300'
                         : 'text-ink-muted'
@@ -876,11 +916,19 @@
                   </td>
                   <td class="whitespace-nowrap px-5 py-2.5 text-right">
                     <span
-                      title="Environment-only setting (cannot be modified via Admin API)"
+                      title={row.item.source === 'file'
+                        ? 'Auto-generated key file in Muara data directory (read-only)'
+                        : 'Environment-only setting (cannot be modified via Admin API)'}
                       class="inline-flex items-center gap-1 rounded-full border border-line-strong bg-canvas px-2 py-0.5 font-mono text-[10px] text-ink-dim"
                     >
                       <Lock class="h-2.5 w-2.5" />
-                      <span>{row.item.source === 'env' ? 'env-only' : 'default'}</span>
+                      <span>
+                        {row.item.source === 'env'
+                          ? 'env-only'
+                          : row.item.source === 'file'
+                            ? 'file'
+                            : 'default'}
+                      </span>
                     </span>
                   </td>
                 </tr>
@@ -980,6 +1028,78 @@
       >
         <Check class="h-3.5 w-3.5" />
         {consoleStore.settingsSaving ? 'Applying...' : 'Confirm & Apply'}
+      </button>
+    </div>
+  </dialog>
+{/if}
+
+{#if restartModalOpen}
+  <dialog
+    {@attach modalLifecycle}
+    oncancel={(e) => {
+      e.preventDefault();
+      closeRestartModal();
+    }}
+    onclick={(e) => {
+      if (e.target === e.currentTarget) closeRestartModal();
+    }}
+    aria-labelledby="restart-confirm-title"
+    class="m-auto w-full max-w-lg rounded-xl border border-line-strong bg-surface p-0 text-ink shadow-2xl shadow-black/75"
+  >
+    <div class="flex items-center justify-between border-b border-line px-5 py-3.5">
+      <div class="min-w-0">
+        <h2 id="restart-confirm-title" class="truncate text-sm font-semibold text-ink">
+          Restart Muara Gateway
+        </h2>
+        <p class="mt-0.5 truncate text-xs text-ink-dim">
+          In-process host reload — applies saved transport session limits
+        </p>
+      </div>
+      <button
+        type="button"
+        disabled={consoleStore.systemRestarting}
+        onclick={closeRestartModal}
+        aria-label="Close restart confirmation modal"
+        class="cursor-pointer rounded-md p-1.5 text-ink-muted transition-colors hover:bg-surface-elevated hover:text-ink disabled:opacity-50"
+      >
+        <X class="h-4 w-4" />
+      </button>
+    </div>
+
+    <div class="space-y-3.5 p-5">
+      <div
+        class="flex items-start gap-2.5 rounded-lg border border-amber-700 bg-amber-950/35 p-3 text-xs text-amber-200"
+      >
+        <AlertTriangle class="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+        <p class="leading-relaxed">
+          Active MCP client sessions and live event streams will briefly disconnect while the HTTP host reloads in-process, then reconnect automatically. This action is recorded in Live Audit.
+        </p>
+      </div>
+
+      {#if dirtyItems.length > 0}
+        <p class="font-mono text-[11px] text-amber-300">
+          Note: {dirtyItems.length} unsaved draft {dirtyItems.length === 1 ? 'change' : 'changes'} will remain unsaved unless you click Save Changes first.
+        </p>
+      {/if}
+    </div>
+
+    <div class="flex items-center justify-end gap-2 border-t border-line bg-surface-elevated px-5 py-3">
+      <button
+        type="button"
+        disabled={consoleStore.systemRestarting}
+        onclick={closeRestartModal}
+        class="cursor-pointer rounded-lg border border-line-strong bg-canvas px-3.5 py-1.5 text-xs font-medium text-ink-muted transition-colors hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
+      >
+        Cancel
+      </button>
+      <button
+        type="button"
+        disabled={consoleStore.systemRestarting}
+        onclick={confirmRestartGateway}
+        class="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-amber-400 px-3.5 py-1.5 text-xs font-semibold text-zinc-950 transition-colors hover:bg-amber-300 disabled:cursor-not-allowed disabled:opacity-50"
+      >
+        <RotateCcw class="h-3.5 w-3.5" />
+        Restart Now
       </button>
     </div>
   </dialog>

@@ -6,7 +6,7 @@ Muara is a self-hosted, single-binary, zero-IdP MCP gateway built on **.NET 10**
 
 ---
 
-## Features (`v0.3.0`)
+## Features (`v0.3.1`)
 
 - **Dual-Port Isolation**
   - Public `:8200`: explicit default-deny allowlist serving `/mcp`, single-segment `/mcp/{profile}`, `/.well-known/*`, `/oauth/*`, and `/healthz` only (hard `404` on `/`, `/assets/*`, `/dashboard`, `/admin/*`, encoded separators, and unknown paths).
@@ -92,7 +92,7 @@ CLI commands:
 - `muara serve` (default) — start dual-port gateway (requires `Muara__Security__OwnerPassphraseHash`).
 - `muara --stdio [--profile <slug>]` — run local stdio gateway mode (zero Kestrel ports, no `OwnerPassphraseHash` required, logs on `stderr` only).
 - `muara hash-passphrase` — generate PBKDF2-HMAC-SHA256 hash (`>= 12` chars; exits before touching `/data`).
-- `muara --version` — print version (`0.3.0`).
+- `muara --version` — print version (`0.3.1`).
 
 ### Connecting an MCP Client
 
@@ -121,6 +121,7 @@ Use `/mcp/{profile}` (for example `/mcp/ide`) to expose a scoped Virtual Profile
 - **`v0.2.2` (Released):** Chromium OAuth 2.1 `form-action` fix (`200 OK` zero-JS HTML redirect trampoline + strict `GET` `form-action 'self'`), out-of-the-box Gemini Web / Claude Web / ChatGPT-Codex Web / loopback redirect presets, quiet default EF Core SQL logging, cross-OS release artifacts (`linux-x64`, `linux-arm64`, `osx-arm64`, `win-x64`), multi-arch GHCR `docker-release` job, and 103 passing xUnit tests.
 - **`v0.2.3` (Released):** Audit attribution (`upstream_slug`/`transport_type` on all tool calls), `GET /mcp/{profile?}` SSE anti-buffering + `: ok\n\n` keepalive behind Cloudflare, `OwnedClientTransport` subprocess cleanup & bounded dispose, `McpSessionRegistry` `LastSeenUtc` + concurrent fan-out, delete-vs-discovery race guard, IPv6 `/64` rate-limit bucketing + `TrustedProxyNetworks`, static `oauth_tokens` pruning, opt-in RAM-only Live Payload Inspector (`64` / `4 KB`, redacted, default `OFF`), `DELETE`/`PUT` PAT & OAuth clients, CI NuGet vuln JSON fail-gate, enriched `Overview` + 3-ribbon Confluence M favicon + `Antigravity` snippet preset + `Pause`/`Play` icon parity + modular Svelte 5 UI polish, and 112 passing xUnit tests.
 - **`v0.3.0` (Released):** SQLite DB-first migration `v3` (`003_v030_settings_and_audit_clients.sql`: `settings` table, `oauth_clients.grant_types_json`, `audit_logs.client_id`/`actor_name` + `ix_audit_logs_client_ts`), lock-free `IGatewaySettingsProvider` live-apply runtime settings (`14` allowlisted keys across live/sensitive/restart-required tiers + `16` read-only env/security posture keys, `GET/PUT/DELETE /admin/api/settings`, zero-payload SSE `settings_changed`, audit trail), immediate health-probe wakeup & live circuit-breaker/DCR rate-limiter updates, OAuth `grant_types` enforcement (`400 unauthorized_client` when `refresh_token` disallowed), per-client/PAT Live Audit actor attribution & click-to-filter, fail-closed `AllowedStdioWorkingDirs`, SSE keepalive body-feature restore & `SemaphoreSlim` serialization, `docs/DESIGN.md` design system canon, 6th **Settings** Dashboard tab, and 120 passing xUnit tests.
+- **`v0.3.1` (Released):** Accurate `Security.MasterKey` posture readout (`"configured (env)"` vs `"configured (file)"` when `/data/master.key` exists vs `"missing"`), top-right `Reset` button alignment for multi-line `AllowedRedirectUriPatterns`, cross-platform in-process host reload (`MuaraServerRunner`, `ServerRestartCoordinator`, bounded TCP re-bind retry, zero subprocesses) + `POST /admin/api/system/restart` (`:8201` Admin + CSRF + `10s` cooldown + `system.restart` audit) wired to an interactive **Restart Muara** confirmation flow in `SettingsTab`, and 125 passing xUnit tests.
 
 ## Documentation
 

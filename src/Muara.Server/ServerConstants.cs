@@ -32,6 +32,11 @@ public static partial class ServerConstants
     public const int AuditSummaryMaxLength = 1024;
     public const int MaxToolSchemaBytes = 16 * 1024;
     public const int MinHealthProbeIntervalSeconds = 5;
+    public const int SystemRestartCooldownSeconds = 10;
+    public const int SystemRestartFlushDelayMs = 250;
+    public const int SystemRestartBindMaxRetries = 5;
+    public const int SystemRestartBindRetryDelayMs = 250;
+    public const string SystemRestartToolName = "system.restart";
     public static readonly TimeSpan DefaultSessionIdleTimeout = TimeSpan.FromMinutes(30);
     public const int DefaultMaxIdleSessionCount = 200;
 

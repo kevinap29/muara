@@ -14,6 +14,7 @@ public sealed class BoundPortsState
 {
     public int PublicPort { get; set; }
     public int AdminPort { get; set; }
+    public DateTimeOffset StartedUtc { get; set; } = DateTimeOffset.UtcNow;
 }
 
 /// <summary>

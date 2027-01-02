@@ -12,12 +12,15 @@ namespace Muara.Server;
 
 public static class ServerServiceCollectionExtensions
 {
-    public static IServiceCollection AddMuaraServer(this IServiceCollection services)
+    public static IServiceCollection AddMuaraServer(
+        this IServiceCollection services,
+        ServerRestartCoordinator? restartCoordinator = null)
     {
         ArgumentNullException.ThrowIfNull(services);
 
         services.AddHttpContextAccessor();
         services.AddSingleton<BoundPortsState>();
+        services.AddSingleton(restartCoordinator ?? new ServerRestartCoordinator());
         services.AddSingleton<GatewaySettingsProvider>();
         services.AddSingleton<IGatewaySettingsProvider>(sp => sp.GetRequiredService<GatewaySettingsProvider>());
         services.AddSingleton<AuthRateLimiter>();

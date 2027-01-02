@@ -314,7 +314,7 @@ internal static class SettingsProjectionHelper
             BuildList("Host.TrustedProxyNetworks", options.Host.TrustedProxyNetworks, configuration),
             BuildList("Host.AllowedAdminHosts", options.Host.AllowedAdminHosts, configuration),
             // Never expose raw secrets or password hashes — only presence indicator.
-            BuildScalar("Security.MasterKey", string.IsNullOrWhiteSpace(options.Security.MasterKey) ? "missing" : "configured", configuration),
+            BuildMasterKeyPosture(options),
             BuildScalar("Security.OwnerPassphraseHash", string.IsNullOrWhiteSpace(options.Security.OwnerPassphraseHash) ? "missing" : "configured", configuration),
             BuildScalar("Security.AllowPrivateNetworkUpstreams", FormatBool(options.Security.AllowPrivateNetworkUpstreams), configuration),
             BuildScalar("Security.AllowStdioUpstreams", FormatBool(options.Security.AllowStdioUpstreams), configuration),
@@ -327,6 +327,23 @@ internal static class SettingsProjectionHelper
             Settings: settings,
             ReadOnlySecurity: readOnlySecurity,
             HasPendingRestart: current.HasPendingRestart);
+    }
+
+    private static ReadOnlySecurityItemDto BuildMasterKeyPosture(MuaraOptions options)
+    {
+        if (!string.IsNullOrWhiteSpace(options.Security.MasterKey))
+        {
+            return new ReadOnlySecurityItemDto("Security.MasterKey", "configured (env)", "env");
+        }
+
+        var dataDir = MuaraOptions.ResolveDataDirectory(options.DataDirectory);
+        var keyPath = Path.Combine(dataDir, MuaraConstants.DefaultMasterKeyFileName);
+        if (File.Exists(keyPath))
+        {
+            return new ReadOnlySecurityItemDto("Security.MasterKey", "configured (file)", "file");
+        }
+
+        return new ReadOnlySecurityItemDto("Security.MasterKey", "missing", "default");
     }
 
     private static ReadOnlySecurityItemDto BuildScalar(string key, string value, IConfiguration configuration) =>

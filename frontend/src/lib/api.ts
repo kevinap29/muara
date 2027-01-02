@@ -18,6 +18,7 @@ import type {
   RotateOAuthClientSecretResult,
   SetAuditCaptureRequest,
   SettingsResponseDto,
+  SystemRestartResponseDto,
   UpdateOAuthClientRequest,
   UpdateSettingsRequest,
   UpstreamDto,
@@ -170,6 +171,11 @@ export const api = {
   resetSetting: (key: string) =>
     request<SettingsResponseDto>(`/admin/api/settings?key=${encodeURIComponent(key)}`, {
       method: 'DELETE'
+    }),
+
+  restartSystem: () =>
+    request<SystemRestartResponseDto>('/admin/api/system/restart', {
+      method: 'POST'
     }),
 
   listUpstreams: (signal?: AbortSignal) => request<UpstreamDto[]>('/admin/api/upstreams', { signal }),
