@@ -444,10 +444,14 @@ export class ConsoleStore {
     this.settingsError = null;
 
     let restartAfterMs = 250;
+    let previousBootId: string | null = this.overview?.bootId ?? null;
     try {
       const response = await api.restartSystem();
       if (typeof response?.restartAfterMs === 'number' && response.restartAfterMs >= 0) {
         restartAfterMs = response.restartAfterMs;
+      }
+      if (typeof response?.previousBootId === 'string' && response.previousBootId.length > 0) {
+        previousBootId = response.previousBootId;
       }
     } catch (err) {
       if (this.restartAbort === abort) {
@@ -456,7 +460,15 @@ export class ConsoleStore {
       this.systemRestarting = false;
       this.systemRestartPhase = null;
       if (err instanceof ApiError && err.status === 401) return false;
-      const msg = extractErrorMessage(err);
+      let msg = extractErrorMessage(err);
+      if (
+        err instanceof ApiError &&
+        err.status === 429 &&
+        err.retryAfterSeconds !== null &&
+        !/\b\d+\s*s\b/i.test(msg)
+      ) {
+        msg = `${msg} Retry in ${err.retryAfterSeconds}s.`;
+      }
       this.settingsError = msg;
       this.pushToast('error', msg);
       return false;
@@ -489,7 +501,8 @@ export class ConsoleStore {
         return false;
       }
 
-      const maxAttempts = 30;
+      const maxAttempts = 60;
+      let sawDisconnect = false;
       for (let attempt = 0; attempt < maxAttempts; attempt++) {
         if (abort.signal.aborted || this.disposed || this.authState !== 'authenticated') {
           return false;
@@ -499,6 +512,17 @@ export class ConsoleStore {
           const overview = await api.getOverview(abort.signal);
           if (abort.signal.aborted || this.disposed || this.authState !== 'authenticated') {
             return false;
+          }
+
+          const hasBootIds = Boolean(previousBootId) && Boolean(overview.bootId);
+          const isOldHostStillDraining = hasBootIds
+            ? overview.bootId === previousBootId
+            : !sawDisconnect && attempt < 2;
+          if (isOldHostStillDraining) {
+            if (!(await sleep(500))) {
+              return false;
+            }
+            continue;
           }
 
           this.overview = overview;
@@ -528,6 +552,7 @@ export class ConsoleStore {
           if (err instanceof ApiError && err.status === 401) {
             return false;
           }
+          sawDisconnect = true;
           // Transient connection reset / 502 / 503 while Kestrel re-binds -> retry.
         }
 
@@ -802,6 +827,7 @@ export class ConsoleStore {
     this.clearRelativeTimeTicker();
     this.bootstrapAbort?.abort();
     this.auditAbort?.abort();
+    this.restartAbort?.abort();
     this.disconnectSse();
     this.clearRefreshTimers();
     this.clearLoginRetryTimer();

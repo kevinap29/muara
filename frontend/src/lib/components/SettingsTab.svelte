@@ -367,7 +367,7 @@
   }
 
   function openRestartModal(): void {
-    if (consoleStore.systemRestarting || consoleStore.settingsSaving) return;
+    if (consoleStore.systemRestarting || consoleStore.settingsSaving || dirtyItems.length > 0) return;
     restartModalOpen = true;
   }
 
@@ -494,7 +494,7 @@
             role="switch"
             aria-checked={row.boolValue}
             aria-label={row.label}
-            disabled={consoleStore.settingsSaving}
+            disabled={consoleStore.settingsSaving || consoleStore.systemRestarting}
             onclick={() => handleToggleBool(row.item)}
             class={[
               'relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border transition-colors disabled:cursor-not-allowed disabled:opacity-50',
@@ -533,7 +533,7 @@
                 <button
                   type="button"
                   aria-label={`Remove pattern ${pat.value}`}
-                  disabled={consoleStore.settingsSaving}
+                  disabled={consoleStore.settingsSaving || consoleStore.systemRestarting}
                   onclick={() => handleRemovePattern(row.item, idx)}
                   class="cursor-pointer rounded p-0.5 text-ink-dim hover:bg-surface-elevated hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
                 >
@@ -550,7 +550,7 @@
               placeholder="http://127.0.0.1:3000/callback"
               aria-label="Add redirect URI pattern"
               aria-invalid={Boolean(patternInputError)}
-              disabled={consoleStore.settingsSaving}
+              disabled={consoleStore.settingsSaving || consoleStore.systemRestarting}
               oninput={(e) => {
                 patternDraftInput = e.currentTarget.value;
                 if (patternInputError) patternInputError = null;
@@ -568,7 +568,7 @@
             />
             <button
               type="button"
-              disabled={consoleStore.settingsSaving}
+              disabled={consoleStore.settingsSaving || consoleStore.systemRestarting}
               onclick={() => handleAddPattern(row.item)}
               class="cursor-pointer rounded-lg border border-line-strong bg-surface-elevated px-2.5 py-1.5 text-xs font-medium text-ink transition-colors hover:border-accent hover:text-accent-bright disabled:cursor-not-allowed disabled:opacity-50"
             >
@@ -681,7 +681,7 @@
         <div class="flex items-center gap-2">
           <button
             type="button"
-            disabled={consoleStore.settingsSaving}
+            disabled={consoleStore.settingsSaving || consoleStore.systemRestarting}
             onclick={handleDiscardChanges}
             class="cursor-pointer rounded-lg border border-line-strong bg-canvas px-3 py-1.5 text-xs font-medium text-ink-muted transition-colors hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
           >
@@ -729,7 +729,10 @@
         </div>
         <button
           type="button"
-          disabled={consoleStore.systemRestarting || consoleStore.settingsSaving}
+          disabled={consoleStore.systemRestarting || consoleStore.settingsSaving || dirtyItems.length > 0}
+          title={dirtyItems.length > 0
+            ? 'Save or discard unsaved settings before restarting Muara'
+            : 'Restart Muara in-process to apply updated session limits'}
           onclick={openRestartModal}
           class="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-amber-500/70 bg-amber-400 px-3 py-1.5 text-xs font-semibold text-zinc-950 transition-colors hover:bg-amber-300 disabled:cursor-not-allowed disabled:opacity-60"
         >

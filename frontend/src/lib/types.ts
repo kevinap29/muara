@@ -39,6 +39,7 @@ export interface ReadOnlySecurityItemDto {
 export interface SystemRestartResponseDto {
   status: 'restarting';
   restartAfterMs: number;
+  previousBootId?: string;
 }
 
 export interface SettingsResponseDto {
@@ -82,6 +83,7 @@ export interface UpstreamStats24hDto {
 
 export interface OverviewDto {
   version: string;
+  bootId?: string;
   uptimeSeconds: number;
   publicPort: number;
   adminPort: number;

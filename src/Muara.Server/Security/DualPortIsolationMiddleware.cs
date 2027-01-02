@@ -12,6 +12,7 @@ namespace Muara.Server.Security;
 /// </summary>
 public sealed class BoundPortsState
 {
+    public string BootId { get; } = Guid.NewGuid().ToString("N");
     public int PublicPort { get; set; }
     public int AdminPort { get; set; }
     public DateTimeOffset StartedUtc { get; set; } = DateTimeOffset.UtcNow;

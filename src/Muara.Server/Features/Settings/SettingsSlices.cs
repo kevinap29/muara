@@ -336,11 +336,19 @@ internal static class SettingsProjectionHelper
             return new ReadOnlySecurityItemDto("Security.MasterKey", "configured (env)", "env");
         }
 
-        var dataDir = MuaraOptions.ResolveDataDirectory(options.DataDirectory);
-        var keyPath = Path.Combine(dataDir, MuaraConstants.DefaultMasterKeyFileName);
-        if (File.Exists(keyPath))
+        try
         {
-            return new ReadOnlySecurityItemDto("Security.MasterKey", "configured (file)", "file");
+            var dataDir = MuaraOptions.ResolveDataDirectory(options.DataDirectory);
+            var keyPath = Path.Combine(dataDir, MuaraConstants.DefaultMasterKeyFileName);
+            var info = new FileInfo(keyPath);
+            if (info.Exists && info.Length > 0)
+            {
+                return new ReadOnlySecurityItemDto("Security.MasterKey", "configured (file)", "file");
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        {
+            return new ReadOnlySecurityItemDto("Security.MasterKey", "missing", "default");
         }
 
         return new ReadOnlySecurityItemDto("Security.MasterKey", "missing", "default");

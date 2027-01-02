@@ -1,5 +1,6 @@
 using FluentValidation;
 using Microsoft.Extensions.DependencyInjection;
+using ModelContextProtocol.Server;
 using Muara.Core.Common;
 using Muara.Core.Mediator;
 using Muara.Server.Features.Audit;
@@ -25,6 +26,9 @@ public static class ServerServiceCollectionExtensions
         services.AddSingleton<IGatewaySettingsProvider>(sp => sp.GetRequiredService<GatewaySettingsProvider>());
         services.AddSingleton<AuthRateLimiter>();
         services.AddSingleton<DcrRateLimiter>();
+        services.AddSingleton<McpGetRateLimiter>();
+        services.AddSingleton<BoundedSseEventStreamStore>();
+        services.AddSingleton<ISseEventStreamStore>(sp => sp.GetRequiredService<BoundedSseEventStreamStore>());
         services.AddSingleton<AdminEventBroadcaster>();
         services.AddSingleton<IAuditLogWriter, AuditLogWriter>();
         services.AddSingleton<LiveAuditPayloadBuffer>();

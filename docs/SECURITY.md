@@ -1,4 +1,4 @@
-# Muara — Security Controls & Invariants (`v0.3.1`)
+# Muara — Security Controls & Invariants (`v0.3.2`)
 
 ## 1. Outbound SSRF & Redirect Safety
 - Only `http` and `https` schemes are accepted; URI userinfo (`user:pass@host`) and fragments are rejected.

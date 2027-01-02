@@ -142,7 +142,20 @@ public sealed class V031PolishAndRestartTests : IDisposable
             Assert.Equal(HttpStatusCode.Forbidden, (await adminClient.SendAsync(badCsrf)).StatusCode);
         }
 
-        // Valid request -> 202 Accepted.
+        // Fetch current host bootId via GET /admin/api/overview.
+        string initialBootId;
+        using (var overviewReq = new HttpRequestMessage(HttpMethod.Get, "/admin/api/overview"))
+        {
+            overviewReq.Headers.Add("Cookie", cookie);
+            var overviewResp = await adminClient.SendAsync(overviewReq);
+            Assert.Equal(HttpStatusCode.OK, overviewResp.StatusCode);
+            var overviewJson = await overviewResp.Content.ReadFromJsonAsync<JsonElement>();
+            initialBootId = overviewJson.GetProperty("bootId").GetString()!;
+            Assert.False(string.IsNullOrWhiteSpace(initialBootId));
+            Assert.Equal(ports.BootId, initialBootId);
+        }
+
+        // Valid request -> 202 Accepted with previousBootId.
         using (var okReq = new HttpRequestMessage(HttpMethod.Post, "/admin/api/system/restart"))
         {
             okReq.Headers.Add("Cookie", cookie);
@@ -152,11 +165,23 @@ public sealed class V031PolishAndRestartTests : IDisposable
             var payload = await okResp.Content.ReadFromJsonAsync<JsonElement>();
             Assert.Equal("restarting", payload.GetProperty("status").GetString());
             Assert.Equal(0, payload.GetProperty("restartAfterMs").GetInt32());
+            Assert.Equal(initialBootId, payload.GetProperty("previousBootId").GetString());
         }
 
         Assert.True(coordinator.IsRestartRequested);
 
-        // Immediate repeat -> 429 RATE_LIMITED with Retry-After.
+        // Immediate repeat while restart is already in-flight -> 409 CONFLICT.
+        using (var inFlightReq = new HttpRequestMessage(HttpMethod.Post, "/admin/api/system/restart"))
+        {
+            inFlightReq.Headers.Add("Cookie", cookie);
+            inFlightReq.Headers.Add(ServerConstants.CsrfHeaderName, csrf);
+            var inFlightResp = await adminClient.SendAsync(inFlightReq);
+            Assert.Equal(HttpStatusCode.Conflict, inFlightResp.StatusCode);
+            Assert.Contains(MuaraConstants.ErrorCodes.Conflict, await inFlightResp.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+        }
+
+        // After host reload consumes the in-flight flag, repeat inside cooldown -> 429 RATE_LIMITED + Retry-After.
+        Assert.True(coordinator.ConsumeRestartRequested());
         using (var spamReq = new HttpRequestMessage(HttpMethod.Post, "/admin/api/system/restart"))
         {
             spamReq.Headers.Add("Cookie", cookie);
@@ -190,28 +215,32 @@ public sealed class V031PolishAndRestartTests : IDisposable
             flushDelay: TimeSpan.FromMilliseconds(250),
             timeProvider: time);
 
-        Assert.True(coordinator.TryReserveRestart(out var retry1, out var delay1));
-        Assert.Equal(0, retry1);
-        Assert.Equal(250, delay1);
+        var r1 = coordinator.ReserveRestart();
+        Assert.Equal(RestartReservationOutcome.Reserved, r1.Outcome);
+        Assert.Equal(0, r1.RetryAfterSeconds);
+        Assert.Equal(250, r1.RestartAfterMs);
         Assert.True(coordinator.IsRestartRequested);
 
-        // Concurrent request while restart already pending -> blocked.
-        Assert.False(coordinator.TryReserveRestart(out var retry2, out _));
-        Assert.Equal(10, retry2);
+        // Concurrent request while restart already pending -> AlreadyInProgress (409).
+        var r2 = coordinator.ReserveRestart();
+        Assert.Equal(RestartReservationOutcome.AlreadyInProgress, r2.Outcome);
+        Assert.Equal(10, r2.RetryAfterSeconds);
 
         // Consume once on loop boundary.
         Assert.True(coordinator.ConsumeRestartRequested());
         Assert.False(coordinator.ConsumeRestartRequested());
 
-        // Still inside 10s cooldown after 5s.
+        // Still inside 10s cooldown after 5s -> CooldownActive (429).
         time.Advance(TimeSpan.FromSeconds(5));
-        Assert.False(coordinator.TryReserveRestart(out var retry3, out _));
-        Assert.Equal(5, retry3);
+        var r3 = coordinator.ReserveRestart();
+        Assert.Equal(RestartReservationOutcome.CooldownActive, r3.Outcome);
+        Assert.Equal(5, r3.RetryAfterSeconds);
 
         // Cooldown elapsed at 10s -> allowed again.
         time.Advance(TimeSpan.FromSeconds(5));
-        Assert.True(coordinator.TryReserveRestart(out var retry4, out _));
-        Assert.Equal(0, retry4);
+        var r4 = coordinator.ReserveRestart();
+        Assert.Equal(RestartReservationOutcome.Reserved, r4.Outcome);
+        Assert.Equal(0, r4.RetryAfterSeconds);
     }
 
     [Fact]
@@ -316,22 +345,39 @@ public sealed class V031PolishAndRestartTests : IDisposable
             using var sseResp = await adminClient.SendAsync(sseReq, HttpCompletionOption.ResponseHeadersRead);
             Assert.Equal(HttpStatusCode.OK, sseResp.StatusCode);
 
-            // Trigger in-process restart via Admin API.
+            // Trigger in-process restart via Admin API and verify previousBootId handshake.
+            var bootId0 = host0.Services.GetRequiredService<BoundPortsState>().BootId;
             using (var restartReq = new HttpRequestMessage(HttpMethod.Post, "/admin/api/system/restart"))
             {
                 restartReq.Headers.Add("Cookie", cookie);
                 restartReq.Headers.Add(ServerConstants.CsrfHeaderName, csrf);
                 var restartResp = await adminClient.SendAsync(restartReq);
                 Assert.Equal(HttpStatusCode.Accepted, restartResp.StatusCode);
+                var payload = await restartResp.Content.ReadFromJsonAsync<JsonElement>();
+                Assert.Equal(bootId0, payload.GetProperty("previousBootId").GetString());
             }
 
             // Wait for fresh WebApplication instance (iteration 1) on the exact same ports.
             var host1 = await host1Started.Task.WaitAsync(TimeSpan.FromSeconds(12));
             Assert.NotSame(host0, host1);
 
+            var bootId1 = host1.Services.GetRequiredService<BoundPortsState>().BootId;
+            Assert.NotEqual(bootId0, bootId1);
+
             var transport1 = host1.Services.GetRequiredService<IOptions<HttpServerTransportOptions>>().Value;
             Assert.Equal(TimeSpan.FromMinutes(45), transport1.IdleTimeout);
             Assert.Equal(320, transport1.MaxIdleSessionCount);
+            Assert.IsType<BoundedSseEventStreamStore>(transport1.EventStreamStore);
+
+            // Overview on new host reports fresh bootId.
+            using (var overviewReq = new HttpRequestMessage(HttpMethod.Get, "/admin/api/overview"))
+            {
+                overviewReq.Headers.Add("Cookie", cookie);
+                var overviewResp = await adminClient.SendAsync(overviewReq);
+                Assert.Equal(HttpStatusCode.OK, overviewResp.StatusCode);
+                var overviewJson = await overviewResp.Content.ReadFromJsonAsync<JsonElement>();
+                Assert.Equal(bootId1, overviewJson.GetProperty("bootId").GetString());
+            }
 
             // Existing SQLite admin session stays valid and hasPendingRestart is now cleared.
             using (var getReq = new HttpRequestMessage(HttpMethod.Get, "/admin/api/settings"))
