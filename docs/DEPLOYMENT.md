@@ -8,8 +8,8 @@ Pull the prebuilt multi-arch GHCR image (`linux/amd64` + `linux/arm64`), or buil
 
 ```bash
 # Option A: Pull prebuilt multi-arch image from GHCR
-# (`deploy/docker-compose.yml` uses local `build:` with `image: muara:0.2.3`, so either run via `docker run` or update `image:` and drop `build:`)
-docker pull ghcr.io/kevinap29/muara:0.2.3
+# (`deploy/docker-compose.yml` uses local `build:` with `image: muara:0.3.0`, so either run via `docker run` or update `image:` and drop `build:`)
+docker pull ghcr.io/kevinap29/muara:0.3.0
 
 cd /opt/muara
 cp deploy/.env.example deploy/.env
@@ -95,7 +95,7 @@ For low-memory Ubuntu VPS hosts (e.g., 2 GB RAM without Docker overhead), run th
 Pick `linux-x64` or `linux-arm64`, verify the checksum before extracting, and install into `/opt/muara`:
 
 ```bash
-VERSION="v0.2.3"
+VERSION="v0.3.0"
 ARCH="linux-x64" # or linux-arm64
 BASE_URL="https://github.com/kevinap29/muara/releases/download/${VERSION}"
 

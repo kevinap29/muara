@@ -12,6 +12,7 @@
   import Scissors from '@lucide/svelte/icons/scissors';
   import Search from '@lucide/svelte/icons/search';
   import ShieldAlert from '@lucide/svelte/icons/shield-alert';
+  import X from '@lucide/svelte/icons/x';
   import { api, ApiError } from '../api';
   import {
     AUDIT_DECISION_OPTIONS,
@@ -33,7 +34,7 @@
     pluralize
   } from '../helpers/format';
   import { consoleStore } from '../state/console.svelte';
-  import type { LiveAuditPayloadDto } from '../types';
+  import type { AuditLogDto, LiveAuditPayloadDto } from '../types';
   import SearchableSelect, { type SelectOption } from './SearchableSelect.svelte';
 
   type PayloadEntryState =
@@ -100,23 +101,51 @@
     }))
   );
 
+  const activeActorFilter = $derived(consoleStore.auditActorFilter);
+
+  function formatActorDisplayName(entry: AuditLogDto): string {
+    if (entry.actorName && entry.actorName.trim().length > 0) {
+      return entry.actorName;
+    }
+    if (entry.actorType === 'stdio_local') return 'Local stdio';
+    if (entry.actorType === 'admin') return 'Admin';
+    return entry.actorType;
+  }
+
+  function formatActorLabel(entry: AuditLogDto): string {
+    const name = formatActorDisplayName(entry);
+    return entry.clientId ? `${name} · ${entry.clientId}` : name;
+  }
+
+  function formatActorFilterKey(entry: AuditLogDto): string {
+    return `${entry.actorType}:${entry.clientId || formatActorDisplayName(entry)}`;
+  }
+
   const filteredLogs = $derived.by(() => {
     const q = searchQuery.trim().toLowerCase();
-    const list = q
-      ? consoleStore.auditLogs.filter(
-          (entry) =>
-            (entry.upstreamSlug ?? '').toLowerCase().includes(q) ||
-            (entry.toolName ?? '').toLowerCase().includes(q) ||
-            (entry.profileSlug ?? '').toLowerCase().includes(q) ||
-            entry.requestId.toLowerCase().includes(q) ||
-            entry.actorType.toLowerCase().includes(q) ||
-            entry.summary.toLowerCase().includes(q) ||
-            (entry.errorCode ?? '').toLowerCase().includes(q)
-        )
-      : consoleStore.auditLogs;
+    const actorFilter = activeActorFilter;
+    const list = consoleStore.auditLogs.filter((entry) => {
+      if (actorFilter && formatActorFilterKey(entry) !== actorFilter.queryValue) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        (entry.actorName ?? '').toLowerCase().includes(q) ||
+        formatActorDisplayName(entry).toLowerCase().includes(q) ||
+        (entry.clientId ?? '').toLowerCase().includes(q) ||
+        entry.actorType.toLowerCase().includes(q) ||
+        (entry.upstreamSlug ?? '').toLowerCase().includes(q) ||
+        (entry.toolName ?? '').toLowerCase().includes(q) ||
+        (entry.profileSlug ?? '').toLowerCase().includes(q) ||
+        entry.requestId.toLowerCase().includes(q) ||
+        entry.summary.toLowerCase().includes(q) ||
+        (entry.errorCode ?? '').toLowerCase().includes(q)
+      );
+    });
     return list.map((entry) => ({
       entry,
       isExpanded: Boolean(expandedIds[entry.id]),
+      isActorFiltered: Boolean(actorFilter && formatActorFilterKey(entry) === actorFilter.queryValue),
       payloadState: payloadCache[entry.requestId]
     }));
   });
@@ -125,7 +154,8 @@
     filterDecision.length > 0 ||
       filterUpstream.length > 0 ||
       filterProfile.length > 0 ||
-      searchQuery.trim().length > 0
+      searchQuery.trim().length > 0 ||
+      activeActorFilter !== null
   );
 
   const atCap = $derived(consoleStore.auditLogs.length >= MAX_AUDIT_ITEMS);
@@ -135,12 +165,44 @@
     return formatRelativeTime(iso);
   }
 
-  async function applyFilters(): Promise<void> {
+  async function applyFilters(serverSearchOverride?: string): Promise<void> {
+    const nextSearch =
+      serverSearchOverride !== undefined
+        ? serverSearchOverride
+        : (activeActorFilter?.serverSearch ?? '');
     await consoleStore.setAuditFilter({
       decision: filterDecision,
       upstreamSlug: filterUpstream,
-      profileSlug: filterProfile
+      profileSlug: filterProfile,
+      search: nextSearch
     });
+  }
+
+  async function toggleActorFilter(entry: AuditLogDto): Promise<void> {
+    const queryValue = formatActorFilterKey(entry);
+    if (activeActorFilter && activeActorFilter.queryValue === queryValue) {
+      await clearActorFilter();
+      return;
+    }
+
+    const serverSearch = (entry.clientId ?? entry.actorName ?? '').trim();
+    consoleStore.setAuditActorFilter({
+      label: formatActorLabel(entry),
+      queryValue,
+      serverSearch
+    });
+
+    if (serverSearch !== (consoleStore.auditFilter.search ?? '')) {
+      await applyFilters(serverSearch);
+    }
+  }
+
+  async function clearActorFilter(): Promise<void> {
+    const hadServerSearch = Boolean((consoleStore.auditFilter.search ?? '').trim());
+    consoleStore.setAuditActorFilter(null);
+    if (hadServerSearch) {
+      await applyFilters('');
+    }
   }
 
   async function clearFilters(): Promise<void> {
@@ -148,7 +210,8 @@
     filterUpstream = '';
     filterProfile = '';
     searchQuery = '';
-    await applyFilters();
+    consoleStore.setAuditActorFilter(null);
+    await applyFilters('');
   }
 
   function setPayloadState(requestId: string, next: PayloadEntryState): void {
@@ -251,7 +314,7 @@
             id="audit-search"
             type="search"
             bind:value={searchQuery}
-            placeholder="Upstream, tool, requestId..."
+            placeholder="Actor, clientId, upstream, tool, requestId..."
             class="w-full rounded-lg border border-line bg-canvas py-2 pl-8 pr-3 text-sm text-ink placeholder:text-ink-dim focus:border-accent"
           />
         </div>
@@ -264,7 +327,7 @@
         <select
           id="audit-decision"
           bind:value={filterDecision}
-          onchange={applyFilters}
+          onchange={() => void applyFilters()}
           class="w-full rounded-lg border border-line bg-canvas px-3 py-2 text-sm text-ink focus:border-accent"
         >
           {#each AUDIT_DECISION_OPTIONS as opt (opt.value || '__all__')}
@@ -284,7 +347,7 @@
           allowEmpty={true}
           emptyLabel="All upstreams"
           ariaLabel="Filter audit logs by upstream"
-          onchange={applyFilters}
+          onchange={() => void applyFilters()}
         />
       </div>
 
@@ -299,7 +362,7 @@
           allowEmpty={true}
           emptyLabel="All profiles"
           ariaLabel="Filter audit logs by profile"
-          onchange={applyFilters}
+          onchange={() => void applyFilters()}
         />
       </div>
     </div>
@@ -309,7 +372,7 @@
         <span class="tabular-nums">
           <strong class="font-mono text-ink-muted">{filteredLogs.length}</strong>
           {filteredLogs.length === 1 ? 'entry' : 'entries'} shown
-          {#if searchQuery.trim() && filteredLogs.length !== consoleStore.auditLogs.length}
+          {#if (searchQuery.trim() || activeActorFilter) && filteredLogs.length !== consoleStore.auditLogs.length}
             <span class="text-ink-dim"> of {consoleStore.auditLogs.length} loaded</span>
           {/if}
         </span>
@@ -435,6 +498,36 @@
     {/if}
   </div>
 
+  {#if activeActorFilter}
+    <div
+      class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-accent bg-surface px-3.5 py-2 text-xs"
+    >
+      <div class="flex flex-wrap items-center gap-2">
+        <span class="text-ink-dim">Filtered by actor:</span>
+        <span
+          class="inline-flex items-center gap-1.5 rounded-full border border-accent bg-accent-soft/50 px-2.5 py-0.5 font-mono text-[11px] text-accent-bright"
+        >
+          <span>{activeActorFilter.label}</span>
+          <button
+            type="button"
+            aria-label="Clear actor filter"
+            onclick={() => void clearActorFilter()}
+            class="cursor-pointer rounded-full p-0.5 transition-colors hover:bg-accent/30"
+          >
+            <X class="h-3 w-3" />
+          </button>
+        </span>
+      </div>
+      <button
+        type="button"
+        onclick={() => void clearActorFilter()}
+        class="cursor-pointer text-xs font-medium text-ink-muted transition-colors hover:text-ink"
+      >
+        Clear
+      </button>
+    </div>
+  {/if}
+
   {#if consoleStore.auditError}
     <div
       role="alert"
@@ -465,7 +558,7 @@
             </tr>
           </thead>
           <tbody class="divide-y divide-line">
-            {#each filteredLogs as { entry, isExpanded, payloadState } (entry.id)}
+            {#each filteredLogs as { entry, isExpanded, isActorFiltered, payloadState } (entry.id)}
               <tr
                 onclick={() => toggleExpand(entry.id, entry.requestId)}
                 class={[
@@ -543,6 +636,32 @@
                   <div class="mt-1.5 flex flex-wrap items-center gap-2">
                     <button
                       type="button"
+                      aria-pressed={isActorFiltered}
+                      aria-label={`Filter by actor ${formatActorLabel(entry)}`}
+                      title={`Filter stream by actor (${entry.actorType})`}
+                      onclick={(e) => {
+                        e.stopPropagation();
+                        void toggleActorFilter(entry);
+                      }}
+                      class={[
+                        'inline-flex max-w-full cursor-pointer items-center gap-1.5 rounded-full border px-2 py-0.5 font-mono text-[10px] transition-colors',
+                        isActorFiltered
+                          ? 'border-accent bg-accent-soft/50 text-accent-bright'
+                          : 'border-line-strong bg-canvas text-ink-muted hover:border-accent hover:text-accent-bright'
+                      ]}
+                    >
+                      <span class="text-ink-dim">{entry.actorType}</span>
+                      <span class="text-ink-dim">·</span>
+                      <span class="truncate font-sans font-medium text-ink">
+                        {formatActorDisplayName(entry)}
+                      </span>
+                      {#if entry.clientId}
+                        <span class="text-ink-dim">·</span>
+                        <span class="truncate text-accent-bright">{entry.clientId}</span>
+                      {/if}
+                    </button>
+                    <button
+                      type="button"
                       onclick={(e) => {
                         e.stopPropagation();
                         void copyValue(`req:${entry.requestId}`, entry.requestId, 'Copied requestId.');
@@ -557,7 +676,6 @@
                         <Copy class="h-2.5 w-2.5" />
                       {/if}
                     </button>
-                    <span class="font-mono text-[10px] text-ink-dim">actor {entry.actorType}</span>
                     {#if entry.errorCode}
                       <span class="font-mono text-[10px] text-rose-300">{entry.errorCode}</span>
                     {/if}
@@ -595,7 +713,9 @@
                           {#if entry.profileSlug}
                             <span class="text-ink-dim">· profile:{entry.profileSlug}</span>
                           {/if}
-                          <span class="text-ink-dim">· actor:{entry.actorType}</span>
+                          <span class="text-ink-muted">
+                            · actor:{entry.actorType} ({formatActorLabel(entry)})
+                          </span>
                           {#if entry.errorCode}
                             <span class="text-rose-300">· {entry.errorCode}</span>
                           {/if}

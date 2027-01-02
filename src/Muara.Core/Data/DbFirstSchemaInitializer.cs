@@ -21,7 +21,8 @@ public sealed class DbFirstSchemaInitializer(
     private static readonly (int Version, string ResourceName)[] Migrations =
     [
         (1, "Muara.Core.Sql.001_init.sql"),
-        (2, "Muara.Core.Sql.002_v020_dcr_and_stdio.sql")
+        (2, "Muara.Core.Sql.002_v020_dcr_and_stdio.sql"),
+        (3, "Muara.Core.Sql.003_v030_settings_and_audit_clients.sql")
     ];
 
     public async Task InitializeAsync(CancellationToken ct = default)

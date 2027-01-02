@@ -74,6 +74,7 @@ public sealed class OAuthClientEntity
     public string ClientName { get; set; } = string.Empty;
     public string? ClientSecretHash { get; set; }
     public string RedirectUrisJson { get; set; } = "[]";
+    public string GrantTypesJson { get; set; } = "[\"authorization_code\",\"refresh_token\"]";
     public string? AllowedProfileSlug { get; set; }
     public bool IsDynamic { get; set; }
     public string TokenEndpointAuthMethod { get; set; } = "none";
@@ -124,6 +125,8 @@ public sealed class AuditLogEntity
     public string TimestampUtc { get; set; } = string.Empty;
     public string RequestId { get; set; } = string.Empty;
     public string ActorType { get; set; } = string.Empty;
+    public string? ClientId { get; set; }
+    public string? ActorName { get; set; }
     public string? ProfileSlug { get; set; }
     public string? UpstreamSlug { get; set; }
     public string? TransportType { get; set; }
@@ -132,4 +135,11 @@ public sealed class AuditLogEntity
     public string? ErrorCode { get; set; }
     public long DurationMs { get; set; }
     public string Summary { get; set; } = string.Empty;
+}
+
+public sealed class SettingEntity
+{
+    public string Key { get; set; } = string.Empty;
+    public string ValueJson { get; set; } = string.Empty;
+    public string UpdatedUtc { get; set; } = string.Empty;
 }

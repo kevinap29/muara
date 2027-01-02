@@ -14,7 +14,8 @@ namespace Muara.Proxy;
 public sealed class StdioUpstreamClient(
     IOptions<MuaraOptions> options,
     IOutputRedactor redactor,
-    ILoggerFactory loggerFactory) : IUpstreamProxyClient
+    ILoggerFactory loggerFactory,
+    IGatewaySettingsProvider? settingsProvider = null) : IUpstreamProxyClient
 {
     private const int MaxDiscoveryPages = 50;
 
@@ -258,7 +259,10 @@ public sealed class StdioUpstreamClient(
             return;
         }
 
-        var shutdownSec = Math.Clamp(options.Value.Proxy.StdioShutdownTimeoutSeconds, 1, 10);
+        var shutdownSec = Math.Clamp(
+            settingsProvider?.Current.StdioShutdownTimeoutSeconds ?? options.Value.Proxy.StdioShutdownTimeoutSeconds,
+            1,
+            10);
         var gateTimeout = TimeSpan.FromSeconds(shutdownSec);
 
         foreach (var kvp in _slots)
@@ -326,9 +330,9 @@ public sealed class StdioUpstreamClient(
 
             var env = BuildChildEnvironment(validated.Value!.Env, validated.Value.SecretEnv);
             var shutdownSec = Math.Clamp(
-                options.Value.Proxy.StdioShutdownTimeoutSeconds,
+                settingsProvider?.Current.StdioShutdownTimeoutSeconds ?? options.Value.Proxy.StdioShutdownTimeoutSeconds,
                 1,
-                MuaraConstants.MaxStdioShutdownTimeoutSec);
+                10);
 
             var transportOptions = new StdioClientTransportOptions
             {

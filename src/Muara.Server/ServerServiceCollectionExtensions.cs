@@ -4,6 +4,7 @@ using Muara.Core.Common;
 using Muara.Core.Mediator;
 using Muara.Server.Features.Audit;
 using Muara.Server.Features.Auth;
+using Muara.Server.Features.Settings;
 using Muara.Server.Security;
 using Muara.Server.Services;
 
@@ -17,6 +18,8 @@ public static class ServerServiceCollectionExtensions
 
         services.AddHttpContextAccessor();
         services.AddSingleton<BoundPortsState>();
+        services.AddSingleton<GatewaySettingsProvider>();
+        services.AddSingleton<IGatewaySettingsProvider>(sp => sp.GetRequiredService<GatewaySettingsProvider>());
         services.AddSingleton<AuthRateLimiter>();
         services.AddSingleton<DcrRateLimiter>();
         services.AddSingleton<AdminEventBroadcaster>();
@@ -44,6 +47,10 @@ public static class ServerServiceCollectionExtensions
         services.AddTransient<IRequestHandler<GetCurrentAdminSessionQuery, Result<AdminSessionDto>>, GetCurrentAdminSessionHandler>();
 
         services.AddTransient<IRequestHandler<GetAuditLogsQuery, Result<IReadOnlyList<AuditLogDto>>>, GetAuditLogsHandler>();
+
+        services.AddTransient<IRequestHandler<GetSettingsQuery, Result<SettingsResponseDto>>, GetSettingsHandler>();
+        services.AddTransient<IRequestHandler<UpdateSettingsCommand, Result<SettingsResponseDto>>, UpdateSettingsHandler>();
+        services.AddTransient<IRequestHandler<ResetSettingCommand, Result<SettingsResponseDto>>, ResetSettingHandler>();
 
         return services;
     }

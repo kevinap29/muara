@@ -9,6 +9,7 @@
   import Trash2 from '@lucide/svelte/icons/trash-2';
   import X from '@lucide/svelte/icons/x';
   import { api } from '../api';
+  import { OAUTH_GRANT_AUTHORIZATION_CODE, OAUTH_GRANT_REFRESH_TOKEN } from '../constants';
   import { modalLifecycle } from '../helpers/dialog';
   import {
     copyToClipboard,
@@ -37,6 +38,7 @@
   let redirectUrisRaw = $state('');
   let allowedProfileSlug = $state('');
   let confidential = $state(false);
+  let allowRefreshToken = $state(true);
   let saving = $state(false);
   let formError = $state<string | null>(null);
   let fieldErrors = $state.raw<Record<string, string>>({});
@@ -87,10 +89,17 @@
         return (
           client.clientName.toLowerCase().includes(q) ||
           client.clientId.toLowerCase().includes(q) ||
-          client.redirectUris.some((uri) => uri.toLowerCase().includes(q))
+          client.redirectUris.some((uri) => uri.toLowerCase().includes(q)) ||
+          (client.grantTypes ?? []).some((grant) => grant.toLowerCase().includes(q))
         );
       });
   });
+
+  function getClientGrants(client: OAuthClientDto): string[] {
+    return client.grantTypes && client.grantTypes.length > 0
+      ? client.grantTypes
+      : [OAUTH_GRANT_AUTHORIZATION_CODE];
+  }
 
   function openCreateModal(): void {
     editingClient = null;
@@ -98,6 +107,7 @@
     redirectUrisRaw = '';
     allowedProfileSlug = '';
     confidential = false;
+    allowRefreshToken = true;
     formError = null;
     fieldErrors = {};
     modalOpen = true;
@@ -109,6 +119,7 @@
     redirectUrisRaw = client.redirectUris.join('\n');
     allowedProfileSlug = client.allowedProfileSlug ?? '';
     confidential = client.hasClientSecret;
+    allowRefreshToken = getClientGrants(client).includes(OAUTH_GRANT_REFRESH_TOKEN);
     formError = null;
     fieldErrors = {};
     modalOpen = true;
@@ -153,12 +164,16 @@
 
     saving = true;
     const targetEdit = editingClient;
+    const grantTypes = allowRefreshToken
+      ? [OAUTH_GRANT_AUTHORIZATION_CODE, OAUTH_GRANT_REFRESH_TOKEN]
+      : [OAUTH_GRANT_AUTHORIZATION_CODE];
     try {
       if (targetEdit) {
         const updated = await api.updateOAuthClient(targetEdit.clientId, {
           clientName: trimmedName,
           redirectUris,
-          allowedProfileSlug: allowedProfileSlug.trim() || null
+          allowedProfileSlug: allowedProfileSlug.trim() || null,
+          grantTypes
         });
         modalOpen = false;
         editingClient = null;
@@ -171,7 +186,8 @@
           clientName: trimmedName,
           redirectUris,
           allowedProfileSlug: allowedProfileSlug.trim() || null,
-          confidential
+          confidential,
+          grantTypes
         });
         modalOpen = false;
         fieldErrors = {};
@@ -359,13 +375,20 @@
         {/if}
       </div>
 
-      {#if consoleStore.capabilities}
-        <div class="flex flex-wrap items-center gap-3 font-mono text-[11px] text-ink-muted tabular-nums">
+      <div class="flex flex-wrap items-center gap-3 font-mono text-[11px] text-ink-muted tabular-nums">
+        {#if consoleStore.capabilities}
           <span>Max Clients: <strong class="text-ink">{consoleStore.capabilities.maxDynamicOAuthClients}</strong></span>
           <span>TTL Days: <strong class="text-ink">{consoleStore.capabilities.dynamicClientTtlDays}</strong></span>
           <span>Rate Limit: <strong class="text-ink">{consoleStore.capabilities.dcrRateLimitPerMinute}/min</strong></span>
-        </div>
-      {/if}
+        {/if}
+        <button
+          type="button"
+          onclick={() => consoleStore.setTab('settings')}
+          class="cursor-pointer font-mono text-[11px] font-medium text-accent-bright underline underline-offset-2 transition-colors hover:text-ink"
+        >
+          Manage in Settings →
+        </button>
+      </div>
     </div>
 
     {#if consoleStore.capabilities?.enableDynamicClientRegistration && consoleStore.capabilities.registrationEndpoint}
@@ -391,9 +414,9 @@
       </div>
     {:else if consoleStore.capabilities && !consoleStore.capabilities.enableDynamicClientRegistration}
       <p class="mt-1.5 text-[11px] text-ink-dim">
-        Fail-closed by default. Set
+        Fail-closed by default. Enable live in Settings or set
         <code class="font-mono text-ink-muted">Muara__Auth__EnableDynamicClientRegistration=true</code>
-        to enable <code class="font-mono text-ink-muted">POST /oauth/register</code>.
+        to expose <code class="font-mono text-ink-muted">POST /oauth/register</code>.
       </p>
     {/if}
   </div>
@@ -438,6 +461,18 @@
               >
                 {formatOAuthClientMeta(client)}
               </span>
+              {#each getClientGrants(client) as grant (grant)}
+                <span
+                  class={[
+                    'inline-flex items-center rounded border px-1.5 py-0.5 font-mono text-[10px] font-medium',
+                    grant === OAUTH_GRANT_REFRESH_TOKEN
+                      ? 'border-accent bg-accent-soft/50 text-accent-bright'
+                      : 'border-line-strong bg-canvas text-ink-muted'
+                  ]}
+                >
+                  {grant}
+                </span>
+              {/each}
             </div>
 
             <p class="font-mono text-xs text-ink-muted">{client.clientId}</p>
@@ -597,6 +632,53 @@
           emptyLabel="Any profile"
           ariaLabel="OAuth client allowed profile"
         />
+      </div>
+
+      <div class="space-y-2.5 rounded-lg border border-line bg-canvas p-3.5">
+        <div class="flex items-center justify-between gap-2">
+          <span class="text-xs font-semibold text-ink">Allowed Grant Types</span>
+          <span class="font-mono text-[10px] text-ink-dim">OAuth 2.1 / RFC 7591</span>
+        </div>
+
+        <label class="flex cursor-not-allowed items-start gap-2.5 text-xs text-ink-muted">
+          <input
+            type="checkbox"
+            checked={true}
+            disabled={true}
+            aria-label="authorization_code grant type required"
+            class="mt-0.5 h-4 w-4 rounded border-line-strong bg-surface-elevated accent-sky-500"
+          />
+          <div>
+            <span class="font-mono font-medium text-ink">authorization_code</span>
+            <span
+              class="ml-1.5 rounded border border-line-strong bg-surface-elevated px-1.5 py-0.5 font-mono text-[10px] text-ink-dim"
+            >
+              required
+            </span>
+            <p class="mt-0.5 text-[11px] text-ink-dim">
+              PKCE S256 authorization code flow (always enabled).
+            </p>
+          </div>
+        </label>
+
+        <label class="flex cursor-pointer items-start gap-2.5 text-xs text-ink">
+          <input
+            type="checkbox"
+            bind:checked={allowRefreshToken}
+            aria-label="Allow refresh_token grant type"
+            class="mt-0.5 h-4 w-4 rounded border-line-strong bg-canvas accent-sky-500"
+          />
+          <div>
+            <span class="font-mono font-medium text-ink">refresh_token</span>
+            <p class="mt-0.5 text-[11px] text-ink-dim">
+              Allow silent token renewal via rotating refresh tokens (mur_rt_*).
+            </p>
+          </div>
+        </label>
+
+        {#if fieldErrors.granttypes}
+          <p class="text-[11px] text-rose-300">{fieldErrors.granttypes}</p>
+        {/if}
       </div>
 
       {#if !editingClient}

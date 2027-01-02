@@ -6,6 +6,7 @@ using Microsoft.AspNetCore.Hosting.Server.Features;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
+using ModelContextProtocol.AspNetCore;
 using ModelContextProtocol.Protocol;
 using Muara.Core;
 using Muara.Core.Common;
@@ -13,6 +14,7 @@ using Muara.Proxy;
 using Muara.Server.Cli;
 using Muara.Server.Endpoints;
 using Muara.Server.Security;
+using Muara.Server.Services;
 
 namespace Muara.Server;
 
@@ -74,11 +76,22 @@ public static class MuaraHostBuilder
             {
                 opts.Stateless = false;
                 opts.PerSessionExecutionContext = false;
-                opts.IdleTimeout = ServerConstants.DefaultSessionIdleTimeout;
-                opts.MaxIdleSessionCount = ServerConstants.DefaultMaxIdleSessionCount;
             })
             .WithListToolsHandler(PublicMcpEndpoints.HandleListToolsAsync)
             .WithCallToolHandler(PublicMcpEndpoints.HandleCallToolAsync);
+
+        builder.Services.AddOptions<HttpServerTransportOptions>()
+            .Configure<IGatewaySettingsProvider>((opts, settingsProvider) =>
+            {
+                if (settingsProvider is GatewaySettingsProvider concrete)
+                {
+                    concrete.EnsureBootLoaded();
+                }
+
+                var snap = settingsProvider.Current;
+                opts.IdleTimeout = TimeSpan.FromMinutes(snap.BootSessionIdleMinutes);
+                opts.MaxIdleSessionCount = snap.BootMaxIdleSessionCount;
+            });
 
         var app = builder.Build();
 
@@ -195,6 +208,16 @@ public static class MuaraHostBuilder
         if (options.Proxy.HealthProbeIntervalSeconds < ServerConstants.MinHealthProbeIntervalSeconds)
         {
             errors.Add($"Proxy:HealthProbeIntervalSeconds must be at least {ServerConstants.MinHealthProbeIntervalSeconds}.");
+        }
+
+        if (options.Proxy.SessionIdleMinutes is < 5 or > 1440)
+        {
+            errors.Add("Proxy:SessionIdleMinutes must be between 5 and 1440.");
+        }
+
+        if (options.Proxy.MaxIdleSessionCount is < 10 or > 10000)
+        {
+            errors.Add("Proxy:MaxIdleSessionCount must be between 10 and 10000.");
         }
 
         if (!PassphraseHasher.IsValidHashFormat(options.Security.OwnerPassphraseHash))

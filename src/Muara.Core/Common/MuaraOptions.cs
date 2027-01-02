@@ -49,6 +49,8 @@ public sealed class ProxyOptions
     public int CircuitBreakerFailureThreshold { get; set; } = 2;
     public int CircuitBreakerCooldownSeconds { get; set; } = 15;
     public int StdioShutdownTimeoutSeconds { get; set; } = MuaraConstants.DefaultStdioShutdownTimeoutSec;
+    public int SessionIdleMinutes { get; set; } = MuaraConstants.DefaultSessionIdleMinutes;
+    public int MaxIdleSessionCount { get; set; } = MuaraConstants.DefaultMaxIdleSessionCount;
     public string ClientName { get; set; } = MuaraConstants.ProductName;
 }
 

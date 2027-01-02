@@ -17,7 +17,9 @@ import type {
   ProfileDto,
   RotateOAuthClientSecretResult,
   SetAuditCaptureRequest,
+  SettingsResponseDto,
   UpdateOAuthClientRequest,
+  UpdateSettingsRequest,
   UpstreamDto,
   UpstreamRefreshResult,
   UpstreamToolsResponseDto,
@@ -159,6 +161,17 @@ export const api = {
   getCapabilities: (signal?: AbortSignal) =>
     request<CapabilitiesDto>('/admin/api/capabilities', { signal }),
 
+  getSettings: (signal?: AbortSignal) =>
+    request<SettingsResponseDto>('/admin/api/settings', { signal }),
+
+  updateSettings: (body: UpdateSettingsRequest) =>
+    request<SettingsResponseDto>('/admin/api/settings', { method: 'PUT', body }),
+
+  resetSetting: (key: string) =>
+    request<SettingsResponseDto>(`/admin/api/settings?key=${encodeURIComponent(key)}`, {
+      method: 'DELETE'
+    }),
+
   listUpstreams: (signal?: AbortSignal) => request<UpstreamDto[]>('/admin/api/upstreams', { signal }),
 
   getUpstreamTools: (idOrSlug: string, signal?: AbortSignal) =>
@@ -252,7 +265,7 @@ export const api = {
     ),
 
   listAuditLogs: (
-    params: { limit: number; beforeUtc?: string | null; filter: AuditFilter },
+    params: { limit: number; beforeUtc?: string | null; filter: AuditFilter; search?: string | null },
     signal?: AbortSignal
   ) => {
     const query = new URLSearchParams();
@@ -261,6 +274,8 @@ export const api = {
     if (params.filter.upstreamSlug.trim()) query.set('upstreamSlug', params.filter.upstreamSlug.trim());
     if (params.filter.profileSlug.trim()) query.set('profileSlug', params.filter.profileSlug.trim());
     if (params.filter.decision.trim()) query.set('decision', params.filter.decision.trim());
+    const effectiveSearch = (params.search ?? params.filter.search ?? '').trim();
+    if (effectiveSearch) query.set('search', effectiveSearch);
     return request<AuditLogDto[]>(`/admin/api/audit?${query.toString()}`, { signal });
   }
 };

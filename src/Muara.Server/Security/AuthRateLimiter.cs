@@ -1,3 +1,4 @@
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 using Muara.Core.Common;
 
@@ -10,7 +11,7 @@ public sealed class AuthRateLimiter
 {
     private readonly Lock _gate = new();
     private readonly Dictionary<string, WindowEntry> _buckets = new(StringComparer.Ordinal);
-    private readonly int _maxFailures;
+    private readonly Func<int> _maxFailuresProvider;
     private readonly TimeSpan _window;
     private readonly int _maxBuckets;
     private readonly TimeProvider _timeProvider;
@@ -29,16 +30,37 @@ public sealed class AuthRateLimiter
         TimeSpan window,
         int maxBuckets = ServerConstants.MaxRateLimiterBuckets,
         TimeProvider? timeProvider = null)
+        : this(
+            maxFailuresProvider: BuildStaticLimitProvider(maxFailures),
+            window: window,
+            maxBuckets: maxBuckets,
+            timeProvider: timeProvider)
     {
-        ArgumentOutOfRangeException.ThrowIfLessThan(maxFailures, 1);
+    }
+
+    public AuthRateLimiter(
+        Func<int> maxFailuresProvider,
+        TimeSpan window,
+        int maxBuckets = ServerConstants.MaxRateLimiterBuckets,
+        TimeProvider? timeProvider = null)
+    {
+        ArgumentNullException.ThrowIfNull(maxFailuresProvider);
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(window, TimeSpan.Zero);
         ArgumentOutOfRangeException.ThrowIfLessThan(maxBuckets, 1);
 
-        _maxFailures = maxFailures;
+        _maxFailuresProvider = maxFailuresProvider;
         _window = window;
         _maxBuckets = maxBuckets;
         _timeProvider = timeProvider ?? TimeProvider.System;
     }
+
+    private static Func<int> BuildStaticLimitProvider(int maxFailures)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(maxFailures, 1);
+        return () => maxFailures;
+    }
+
+    private int GetEffectiveLimit() => Math.Max(1, _maxFailuresProvider());
 
     public int BucketCount
     {
@@ -71,7 +93,7 @@ public sealed class AuthRateLimiter
                 return false;
             }
 
-            if (entry.FailureCount >= _maxFailures)
+            if (entry.FailureCount >= GetEffectiveLimit())
             {
                 var remaining = entry.WindowEndUtc - now;
                 retryAfterSeconds = Math.Max(1, (int)Math.Ceiling(remaining.TotalSeconds));
@@ -92,18 +114,20 @@ public sealed class AuthRateLimiter
         var key = NormalizeKey(ipKey);
         var now = _timeProvider.GetUtcNow();
 
+        var limit = GetEffectiveLimit();
+
         lock (_gate)
         {
             if (_buckets.TryGetValue(key, out var existing) && now < existing.WindowEndUtc)
             {
                 existing.FailureCount++;
                 existing.LastSeenUtc = now;
-                return existing.FailureCount >= _maxFailures;
+                return existing.FailureCount >= limit;
             }
 
             if (_buckets.Count >= _maxBuckets && !_buckets.ContainsKey(key))
             {
-                EvictExpiredAndEnsureCapacityLocked(now);
+                EvictExpiredAndEnsureCapacityLocked(now, limit);
             }
 
             _buckets[key] = new WindowEntry
@@ -113,7 +137,7 @@ public sealed class AuthRateLimiter
                 LastSeenUtc = now
             };
 
-            return 1 >= _maxFailures;
+            return 1 >= limit;
         }
     }
 
@@ -127,11 +151,13 @@ public sealed class AuthRateLimiter
         var key = NormalizeKey(ipKey);
         var now = _timeProvider.GetUtcNow();
 
+        var limit = GetEffectiveLimit();
+
         lock (_gate)
         {
             if (_buckets.TryGetValue(key, out var existing) && now < existing.WindowEndUtc)
             {
-                if (existing.FailureCount >= _maxFailures)
+                if (existing.FailureCount >= limit)
                 {
                     var remaining = existing.WindowEndUtc - now;
                     retryAfterSeconds = Math.Max(1, (int)Math.Ceiling(remaining.TotalSeconds));
@@ -146,7 +172,7 @@ public sealed class AuthRateLimiter
 
             if (_buckets.Count >= _maxBuckets && !_buckets.ContainsKey(key))
             {
-                EvictExpiredAndEnsureCapacityLocked(now);
+                EvictExpiredAndEnsureCapacityLocked(now, limit);
             }
 
             _buckets[key] = new WindowEntry
@@ -188,7 +214,7 @@ public sealed class AuthRateLimiter
         }
     }
 
-    private void EvictExpiredAndEnsureCapacityLocked(DateTimeOffset now)
+    private void EvictExpiredAndEnsureCapacityLocked(DateTimeOffset now, int maxFailures)
     {
         List<string>? expired = null;
         string? oldestUnlockedKey = null;
@@ -205,7 +231,7 @@ public sealed class AuthRateLimiter
                 continue;
             }
 
-            if (entry.FailureCount < _maxFailures)
+            if (entry.FailureCount < maxFailures)
             {
                 if (entry.LastSeenUtc < oldestUnlockedSeen)
                 {
@@ -261,7 +287,21 @@ public sealed class DcrRateLimiter
 {
     private readonly AuthRateLimiter _inner;
 
-    public DcrRateLimiter(IOptions<MuaraOptions> options, TimeProvider? timeProvider = null)
+    [ActivatorUtilitiesConstructor]
+    public DcrRateLimiter(
+        IOptions<MuaraOptions> options,
+        IGatewaySettingsProvider? settingsProvider = null)
+        : this(
+            maxRequestsProvider: () => Math.Max(
+                1,
+                settingsProvider?.Current.DcrRateLimitPerMinute ?? options.Value.Auth.DcrRateLimitPerMinute),
+            window: TimeSpan.FromSeconds(ServerConstants.RateLimitWindowSeconds),
+            maxBuckets: ServerConstants.MaxRateLimiterBuckets,
+            timeProvider: null)
+    {
+    }
+
+    public DcrRateLimiter(IOptions<MuaraOptions> options, TimeProvider timeProvider)
         : this(
             maxRequestsPerWindow: Math.Max(1, options.Value.Auth.DcrRateLimitPerMinute),
             window: TimeSpan.FromSeconds(ServerConstants.RateLimitWindowSeconds),
@@ -277,6 +317,15 @@ public sealed class DcrRateLimiter
         TimeProvider? timeProvider = null)
     {
         _inner = new AuthRateLimiter(maxRequestsPerWindow, window, maxBuckets, timeProvider);
+    }
+
+    public DcrRateLimiter(
+        Func<int> maxRequestsProvider,
+        TimeSpan window,
+        int maxBuckets = ServerConstants.MaxRateLimiterBuckets,
+        TimeProvider? timeProvider = null)
+    {
+        _inner = new AuthRateLimiter(maxRequestsProvider, window, maxBuckets, timeProvider);
     }
 
     public int BucketCount => _inner.BucketCount;

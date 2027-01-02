@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 using Muara.Core.Common;
 using Muara.Core.Contracts;
@@ -8,20 +9,34 @@ namespace Muara.Proxy;
 public sealed class UpstreamCircuitBreaker : IUpstreamCircuitBreaker
 {
     private readonly ConcurrentDictionary<string, CircuitEntry> _entries = new(StringComparer.Ordinal);
-    private readonly int _failureThreshold;
-    private readonly TimeSpan _cooldown;
+    private readonly IOptions<MuaraOptions> _options;
+    private readonly IGatewaySettingsProvider? _settingsProvider;
     private readonly Func<DateTimeOffset> _utcNow;
+
+    [ActivatorUtilitiesConstructor]
+    public UpstreamCircuitBreaker(
+        IOptions<MuaraOptions> options,
+        IGatewaySettingsProvider? settingsProvider = null)
+        : this(options, utcNowProvider: null, settingsProvider)
+    {
+    }
 
     public UpstreamCircuitBreaker(
         IOptions<MuaraOptions> options,
-        Func<DateTimeOffset>? utcNowProvider = null)
+        Func<DateTimeOffset>? utcNowProvider,
+        IGatewaySettingsProvider? settingsProvider = null)
     {
         ArgumentNullException.ThrowIfNull(options);
-        var proxyOptions = options.Value.Proxy;
-        _failureThreshold = Math.Max(1, proxyOptions.CircuitBreakerFailureThreshold);
-        _cooldown = TimeSpan.FromSeconds(Math.Max(1, proxyOptions.CircuitBreakerCooldownSeconds));
+        _options = options;
+        _settingsProvider = settingsProvider;
         _utcNow = utcNowProvider ?? (() => DateTimeOffset.UtcNow);
     }
+
+    private int FailureThreshold =>
+        Math.Max(1, _settingsProvider?.Current.CircuitBreakerFailureThreshold ?? _options.Value.Proxy.CircuitBreakerFailureThreshold);
+
+    private TimeSpan Cooldown =>
+        TimeSpan.FromSeconds(Math.Max(1, _settingsProvider?.Current.CircuitBreakerCooldownSeconds ?? _options.Value.Proxy.CircuitBreakerCooldownSeconds));
 
     public bool CanAttempt(string upstreamSlug)
     {
@@ -37,7 +52,7 @@ public sealed class UpstreamCircuitBreaker : IUpstreamCircuitBreaker
                 return false;
             }
 
-            if (entry.ConsecutiveFailures < _failureThreshold)
+            if (entry.ConsecutiveFailures < FailureThreshold)
             {
                 return true;
             }
@@ -79,10 +94,10 @@ public sealed class UpstreamCircuitBreaker : IUpstreamCircuitBreaker
                 return;
             }
 
-            if (entry.ConsecutiveFailures >= _failureThreshold)
+            if (entry.ConsecutiveFailures >= FailureThreshold)
             {
                 entry.HealthState = MuaraConstants.HealthStates.Offline;
-                entry.NextRetryUtc = now.Add(_cooldown);
+                entry.NextRetryUtc = now.Add(Cooldown);
             }
             else
             {

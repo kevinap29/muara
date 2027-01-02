@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using ModelContextProtocol;
 using ModelContextProtocol.Protocol;
@@ -37,7 +38,8 @@ public sealed record LiveAuditPayloadDto(
 public sealed class LiveAuditPayloadBuffer(
     IOptions<MuaraOptions> options,
     IOutputRedactor redactor,
-    TimeProvider? timeProvider = null)
+    TimeProvider? timeProvider = null,
+    ILogger<LiveAuditPayloadBuffer>? logger = null)
 {
     public const int MaxEntries = 64;
     public const int MaxBytesPerField = 4096;
@@ -252,8 +254,9 @@ public sealed class LiveAuditPayloadBuffer(
             var element = JsonSerializer.SerializeToElement(arguments);
             return RedactedJsonSerializer.SerializeRedactedPreview(element, MaxBytesPerField, redactor);
         }
-        catch
+        catch (Exception ex)
         {
+            logger?.LogDebug("Live audit argument serialization skipped ({ExceptionType}).", ex.GetType().Name);
             return ("{}", 0, false);
         }
     }
@@ -265,8 +268,9 @@ public sealed class LiveAuditPayloadBuffer(
             var element = JsonSerializer.SerializeToElement(result, McpJsonUtilities.DefaultOptions);
             return RedactedJsonSerializer.SerializeRedactedPreview(element, MaxBytesPerField, redactor);
         }
-        catch
+        catch (Exception ex)
         {
+            logger?.LogDebug("Live audit result serialization skipped ({ExceptionType}).", ex.GetType().Name);
             return ("{}", 0, false);
         }
     }
