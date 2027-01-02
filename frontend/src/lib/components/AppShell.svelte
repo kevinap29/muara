@@ -8,6 +8,7 @@
   import Menu from '@lucide/svelte/icons/menu';
   import RefreshCw from '@lucide/svelte/icons/refresh-cw';
   import Server from '@lucide/svelte/icons/server';
+  import SlidersHorizontal from '@lucide/svelte/icons/sliders-horizontal';
   import X from '@lucide/svelte/icons/x';
   import type { Snippet } from 'svelte';
   import type { Attachment } from 'svelte/attachments';
@@ -55,7 +56,12 @@
     { id: 'upstreams', label: 'Upstreams', description: 'Remote servers & secrets' },
     { id: 'profiles', label: 'Profiles', description: 'Virtual endpoint routing' },
     { id: 'auth', label: 'Auth & Connectors', description: 'PATs, OAuth & snippets' },
-    { id: 'audit', label: 'Live Audit', description: 'Real-time request feed' }
+    { id: 'audit', label: 'Live Audit', description: 'Real-time request feed' },
+    {
+      id: 'settings',
+      label: 'Settings',
+      description: 'Runtime gateway settings, TTLs, DCR policy, and read-only environment posture'
+    }
   ];
 
   const activeItem = $derived(
@@ -90,8 +96,10 @@
     <Layers class="h-4 w-4 shrink-0" />
   {:else if id === 'auth'}
     <KeyRound class="h-4 w-4 shrink-0" />
-  {:else}
+  {:else if id === 'audit'}
     <Activity class="h-4 w-4 shrink-0" />
+  {:else}
+    <SlidersHorizontal class="h-4 w-4 shrink-0" />
   {/if}
 {/snippet}
 
@@ -135,6 +143,16 @@
             <span class="rounded bg-canvas px-1.5 py-0.5 font-mono text-[11px] text-ink-muted tabular-nums">
               {consoleStore.overview.profilesCount}
             </span>
+          {:else if item.id === 'settings' && consoleStore.settingsDirtyCount > 0}
+            <span
+              class="h-2 w-2 shrink-0 rounded-full bg-accent-bright"
+              title={`${consoleStore.settingsDirtyCount} unsaved changes`}
+            ></span>
+          {:else if item.id === 'settings' && consoleStore.settings?.hasPendingRestart}
+            <span
+              class="h-2 w-2 shrink-0 rounded-full bg-amber-400"
+              title="Restart required to apply transport session limits"
+            ></span>
           {/if}
         </button>
       {/each}

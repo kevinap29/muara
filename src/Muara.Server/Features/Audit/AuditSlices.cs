@@ -19,14 +19,17 @@ public sealed record AuditLogDto(
     string? ErrorCode,
     long DurationMs,
     string Summary,
-    string? TransportType = null);
+    string? TransportType = null,
+    string? ClientId = null,
+    string? ActorName = null);
 
 public sealed record GetAuditLogsQuery(
     int Limit = 50,
     DateTimeOffset? BeforeUtc = null,
     string? UpstreamSlug = null,
     string? ProfileSlug = null,
-    string? Decision = null) : IRequest<Result<IReadOnlyList<AuditLogDto>>>;
+    string? Decision = null,
+    string? Search = null) : IRequest<Result<IReadOnlyList<AuditLogDto>>>;
 
 public sealed class GetAuditLogsQueryValidator : AbstractValidator<GetAuditLogsQuery>
 {
@@ -36,6 +39,7 @@ public sealed class GetAuditLogsQueryValidator : AbstractValidator<GetAuditLogsQ
         RuleFor(x => x.UpstreamSlug).MaximumLength(64).When(x => x.UpstreamSlug is not null);
         RuleFor(x => x.ProfileSlug).MaximumLength(64).When(x => x.ProfileSlug is not null);
         RuleFor(x => x.Decision).MaximumLength(16).When(x => x.Decision is not null);
+        RuleFor(x => x.Search).MaximumLength(128).When(x => x.Search is not null);
     }
 }
 
@@ -67,6 +71,18 @@ public sealed class GetAuditLogsHandler(
         {
             var decision = request.Decision.Trim();
             query = query.Where(a => a.Decision == decision);
+        }
+
+        if (!string.IsNullOrWhiteSpace(request.Search))
+        {
+            var escaped = request.Search.Trim()
+                .Replace("\\", "\\\\", StringComparison.Ordinal)
+                .Replace("%", "\\%", StringComparison.Ordinal)
+                .Replace("_", "\\_", StringComparison.Ordinal);
+            var pattern = $"%{escaped}%";
+            query = query.Where(a =>
+                (a.ClientId != null && EF.Functions.Like(a.ClientId, pattern, "\\")) ||
+                (a.ActorName != null && EF.Functions.Like(a.ActorName, pattern, "\\")));
         }
 
         query = query
@@ -147,6 +163,8 @@ public sealed class GetAuditLogsHandler(
             entity.ErrorCode,
             entity.DurationMs,
             entity.Summary,
-            entity.TransportType);
+            entity.TransportType,
+            entity.ClientId,
+            entity.ActorName);
     }
 }

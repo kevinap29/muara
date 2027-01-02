@@ -51,7 +51,7 @@ public sealed class DbMigrationV020Tests : IDisposable
         var conn = db.Database.GetDbConnection();
         await conn.OpenAsync();
 
-        Assert.Equal(2, await ReadUserVersionAsync(conn));
+        Assert.Equal(3, await ReadUserVersionAsync(conn));
 
         var upstreamCols = await ReadColumnNamesAsync(conn, "upstreams");
         foreach (var col in new[]
@@ -75,7 +75,8 @@ public sealed class DbMigrationV020Tests : IDisposable
                      "is_dynamic",
                      "token_endpoint_auth_method",
                      "expires_utc",
-                     "client_ip_hash"
+                     "client_ip_hash",
+                     "grant_types_json"
                  })
         {
             Assert.Contains(col, oauthCols);
@@ -83,10 +84,25 @@ public sealed class DbMigrationV020Tests : IDisposable
 
         var auditCols = await ReadColumnNamesAsync(conn, "audit_logs");
         Assert.Contains("transport_type", auditCols);
+        Assert.Contains("client_id", auditCols);
+        Assert.Contains("actor_name", auditCols);
+
+        var settingsCols = await ReadColumnNamesAsync(conn, "settings");
+        Assert.Contains("key", settingsCols);
+        Assert.Contains("value_json", settingsCols);
+        Assert.Contains("updated_utc", settingsCols);
 
         await using var idxCmd = conn.CreateCommand();
-        idxCmd.CommandText = "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'ix_oauth_clients_dynamic_exp';";
-        Assert.Equal("ix_oauth_clients_dynamic_exp", (string?)await idxCmd.ExecuteScalarAsync());
+        idxCmd.CommandText = "SELECT name FROM sqlite_master WHERE type = 'index' AND name IN ('ix_oauth_clients_dynamic_exp', 'ix_audit_logs_client_ts') ORDER BY name;";
+        var indexes = new List<string>();
+        await using (var reader = await idxCmd.ExecuteReaderAsync())
+        {
+            while (await reader.ReadAsync())
+            {
+                indexes.Add(reader.GetString(0));
+            }
+        }
+        Assert.Equal(["ix_audit_logs_client_ts", "ix_oauth_clients_dynamic_exp"], indexes);
     }
 
     [Fact]
@@ -150,17 +166,21 @@ public sealed class DbMigrationV020Tests : IDisposable
         Assert.False(pubClient.IsDynamic);
         Assert.Equal("none", pubClient.TokenEndpointAuthMethod);
         Assert.Null(pubClient.ClientSecretHash);
+        Assert.Equal("[\"authorization_code\",\"refresh_token\"]", pubClient.GrantTypesJson);
         Assert.Null(pubClient.ExpiresUtc);
         Assert.Null(pubClient.ClientIpHash);
 
         var confClient = await db.OAuthClients.AsNoTracking().SingleAsync(c => c.ClientId == "mur_client_conf");
         Assert.False(confClient.IsDynamic);
         Assert.Equal("none", confClient.TokenEndpointAuthMethod);
+        Assert.Equal("[\"authorization_code\",\"refresh_token\"]", confClient.GrantTypesJson);
         Assert.Equal("sha256:legacyhash", confClient.ClientSecretHash);
         Assert.Equal("ide", confClient.AllowedProfileSlug);
 
         var audit = await db.AuditLogs.AsNoTracking().SingleAsync(a => a.Id == "aud_v1");
         Assert.Null(audit.TransportType);
+        Assert.Null(audit.ClientId);
+        Assert.Null(audit.ActorName);
         Assert.Equal("Legacy call", audit.Summary);
 
         var conn = db.Database.GetDbConnection();
@@ -169,7 +189,7 @@ public sealed class DbMigrationV020Tests : IDisposable
             await conn.OpenAsync();
         }
 
-        Assert.Equal(2, await ReadUserVersionAsync(conn));
+        Assert.Equal(3, await ReadUserVersionAsync(conn));
     }
 
     [Fact]

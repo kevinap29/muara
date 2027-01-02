@@ -19,7 +19,8 @@ public sealed class UpstreamHealthProbeService(
     AdminEventBroadcaster eventBroadcaster,
     McpSessionRegistry sessionRegistry,
     IOptions<MuaraOptions> options,
-    ILogger<UpstreamHealthProbeService> logger) : BackgroundService
+    ILogger<UpstreamHealthProbeService> logger,
+    IGatewaySettingsProvider? settingsProvider = null) : BackgroundService
 {
     private const int PruneBatchSize = 500;
     private static readonly TimeSpan PruneInterval = TimeSpan.FromHours(1);
@@ -32,6 +33,14 @@ public sealed class UpstreamHealthProbeService(
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        var waitGate = new Lock();
+        CancellationTokenSource? activeWaitCts = null;
+        var currentIntervalSeconds = ResolveIntervalSeconds();
+        var pendingImmediateCycle = false;
+        var disposed = false;
+
+        var timer = new PeriodicTimer(TimeSpan.FromSeconds(currentIntervalSeconds));
+
         void OnCatalogChanged(object? sender, string upstreamSlug)
         {
             try
@@ -44,20 +53,97 @@ public sealed class UpstreamHealthProbeService(
             }
         }
 
-        catalogAggregator.CatalogChanged += OnCatalogChanged;
+        void OnSettingsChanged(GatewaySettingsSnapshot snapshot)
+        {
+            var nextInterval = Math.Max(ServerConstants.MinHealthProbeIntervalSeconds, snapshot.HealthProbeIntervalSeconds);
+            lock (waitGate)
+            {
+                if (disposed || nextInterval == currentIntervalSeconds)
+                {
+                    return;
+                }
+
+                var shrank = nextInterval < currentIntervalSeconds;
+                currentIntervalSeconds = nextInterval;
+                timer.Period = TimeSpan.FromSeconds(nextInterval);
+                if (shrank)
+                {
+                    pendingImmediateCycle = true;
+                }
+
+                try
+                {
+                    activeWaitCts?.Cancel();
+                }
+                catch (ObjectDisposedException)
+                {
+                    // Loop already exited wait scope.
+                }
+            }
+        }
+
         try
         {
-            var intervalSeconds = Math.Max(
-                ServerConstants.MinHealthProbeIntervalSeconds,
-                options.Value.Proxy.HealthProbeIntervalSeconds);
-
-            using var timer = new PeriodicTimer(TimeSpan.FromSeconds(intervalSeconds));
+            catalogAggregator.CatalogChanged += OnCatalogChanged;
+            if (settingsProvider is not null)
+            {
+                settingsProvider.Changed += OnSettingsChanged;
+            }
 
             // Initial non-blocking warm probe on startup.
             await RunCycleAsync(stoppingToken).ConfigureAwait(false);
 
-            while (await timer.WaitForNextTickAsync(stoppingToken).ConfigureAwait(false))
+            while (!stoppingToken.IsCancellationRequested)
             {
+                CancellationTokenSource waitCts;
+                lock (waitGate)
+                {
+                    waitCts = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+                    activeWaitCts = waitCts;
+                }
+
+                var wokeForSettings = false;
+                var runImmediate = false;
+                try
+                {
+                    var ticked = await timer.WaitForNextTickAsync(waitCts.Token).ConfigureAwait(false);
+                    if (!ticked)
+                    {
+                        break;
+                    }
+
+                    lock (waitGate)
+                    {
+                        pendingImmediateCycle = false;
+                    }
+                }
+                catch (OperationCanceledException) when (!stoppingToken.IsCancellationRequested)
+                {
+                    wokeForSettings = true;
+                    lock (waitGate)
+                    {
+                        runImmediate = pendingImmediateCycle;
+                        pendingImmediateCycle = false;
+                    }
+                }
+                finally
+                {
+                    lock (waitGate)
+                    {
+                        if (ReferenceEquals(activeWaitCts, waitCts))
+                        {
+                            activeWaitCts = null;
+                        }
+                    }
+
+                    waitCts.Dispose();
+                }
+
+                if (wokeForSettings && !runImmediate)
+                {
+                    continue;
+                }
+
                 await RunCycleAsync(stoppingToken).ConfigureAwait(false);
             }
         }
@@ -67,15 +153,33 @@ public sealed class UpstreamHealthProbeService(
         }
         finally
         {
+            if (settingsProvider is not null)
+            {
+                settingsProvider.Changed -= OnSettingsChanged;
+            }
+
             catalogAggregator.CatalogChanged -= OnCatalogChanged;
+
+            lock (waitGate)
+            {
+                disposed = true;
+                timer.Dispose();
+            }
         }
     }
+
+    private int ResolveIntervalSeconds() =>
+        Math.Max(
+            ServerConstants.MinHealthProbeIntervalSeconds,
+            settingsProvider?.Current.HealthProbeIntervalSeconds ?? options.Value.Proxy.HealthProbeIntervalSeconds);
 
     private async Task RunCycleAsync(CancellationToken ct)
     {
         try
         {
-            sessionRegistry.EvictIdleSessions(ServerConstants.DefaultSessionIdleTimeout);
+            var bootIdleMinutes = settingsProvider?.Current.BootSessionIdleMinutes ??
+                                  Math.Max(1, options.Value.Proxy.SessionIdleMinutes);
+            sessionRegistry.EvictIdleSessions(TimeSpan.FromMinutes(bootIdleMinutes));
             await catalogAggregator.RefreshAllAsync(ct).ConfigureAwait(false);
             eventBroadcaster.Publish("upstream_health", new
             {

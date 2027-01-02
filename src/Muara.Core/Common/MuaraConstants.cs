@@ -16,6 +16,8 @@ public static class MuaraConstants
     public const int MaxCallTimeoutSec = 600;
     public const int DefaultStdioShutdownTimeoutSec = 5;
     public const int MaxStdioShutdownTimeoutSec = 60;
+    public const int DefaultSessionIdleMinutes = 30;
+    public const int DefaultMaxIdleSessionCount = 200;
     public const int MaxStdioArgs = 64;
     public const int MaxStdioArgLength = 1024;
     public const int MaxStdioEnvVars = 64;
@@ -90,6 +92,9 @@ public static class MuaraConstants
         public const string StdioDisabled = "STDIO_DISABLED";
         public const string StdioCommandBlocked = "STDIO_COMMAND_BLOCKED";
         public const string InvalidWorkingDirectory = "INVALID_WORKING_DIRECTORY";
+        public const string SettingReadOnly = "SETTING_READ_ONLY";
+        public const string UnknownSettingKey = "UNKNOWN_SETTING_KEY";
+        public const string SensitiveConfirmationRequired = "SENSITIVE_CONFIRMATION_REQUIRED";
     }
 
     public static class TokenPrefixes

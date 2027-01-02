@@ -13,6 +13,7 @@ public sealed class MuaraDbContext(DbContextOptions<MuaraDbContext> options) : D
     public DbSet<OAuthTokenEntity> OAuthTokens => Set<OAuthTokenEntity>();
     public DbSet<AdminSessionEntity> AdminSessions => Set<AdminSessionEntity>();
     public DbSet<AuditLogEntity> AuditLogs => Set<AuditLogEntity>();
+    public DbSet<SettingEntity> Settings => Set<SettingEntity>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
@@ -105,6 +106,10 @@ public sealed class MuaraDbContext(DbContextOptions<MuaraDbContext> options) : D
             entity.Property(e => e.ClientName).HasColumnName("client_name").IsRequired();
             entity.Property(e => e.ClientSecretHash).HasColumnName("client_secret_hash");
             entity.Property(e => e.RedirectUrisJson).HasColumnName("redirect_uris_json").IsRequired();
+            entity.Property(e => e.GrantTypesJson)
+                .HasColumnName("grant_types_json")
+                .IsRequired()
+                .HasDefaultValue("[\"authorization_code\",\"refresh_token\"]");
             entity.Property(e => e.AllowedProfileSlug).HasColumnName("allowed_profile_slug");
             entity.Property(e => e.IsDynamic).HasColumnName("is_dynamic");
             entity.Property(e => e.TokenEndpointAuthMethod).HasColumnName("token_endpoint_auth_method").IsRequired();
@@ -173,6 +178,8 @@ public sealed class MuaraDbContext(DbContextOptions<MuaraDbContext> options) : D
             entity.Property(e => e.TimestampUtc).HasColumnName("timestamp_utc").IsRequired();
             entity.Property(e => e.RequestId).HasColumnName("request_id").IsRequired();
             entity.Property(e => e.ActorType).HasColumnName("actor_type").IsRequired();
+            entity.Property(e => e.ClientId).HasColumnName("client_id");
+            entity.Property(e => e.ActorName).HasColumnName("actor_name");
             entity.Property(e => e.ProfileSlug).HasColumnName("profile_slug");
             entity.Property(e => e.UpstreamSlug).HasColumnName("upstream_slug");
             entity.Property(e => e.TransportType).HasColumnName("transport_type");
@@ -183,6 +190,19 @@ public sealed class MuaraDbContext(DbContextOptions<MuaraDbContext> options) : D
             entity.Property(e => e.Summary).HasColumnName("summary").IsRequired();
             entity.HasIndex(e => e.TimestampUtc).IsDescending().HasDatabaseName("ix_audit_logs_ts");
             entity.HasIndex(e => new { e.UpstreamSlug, e.TimestampUtc }).IsDescending(false, true).HasDatabaseName("ix_audit_logs_upstream");
+            entity.HasIndex(e => new { e.ClientId, e.TimestampUtc })
+                .IsDescending(false, true)
+                .HasDatabaseName("ix_audit_logs_client_ts")
+                .HasFilter("client_id IS NOT NULL");
+        });
+
+        modelBuilder.Entity<SettingEntity>(entity =>
+        {
+            entity.ToTable("settings");
+            entity.HasKey(e => e.Key);
+            entity.Property(e => e.Key).HasColumnName("key");
+            entity.Property(e => e.ValueJson).HasColumnName("value_json").IsRequired();
+            entity.Property(e => e.UpdatedUtc).HasColumnName("updated_utc").IsRequired();
         });
     }
 }

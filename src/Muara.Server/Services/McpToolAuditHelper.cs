@@ -17,7 +17,9 @@ internal static class McpToolAuditHelper
         string profileSlug,
         string toolName,
         IReadOnlyDictionary<string, JsonElement>? arguments,
-        CancellationToken ct)
+        CancellationToken ct,
+        string? clientId = null,
+        string? actorName = null)
     {
         var sw = Stopwatch.StartNew();
         var execution = await aggregator
@@ -81,7 +83,9 @@ internal static class McpToolAuditHelper
                 gatewayErrorCode,
                 sw.ElapsedMilliseconds,
                 summary,
-                transportType),
+                transportType,
+                clientId,
+                actorName),
             ct).ConfigureAwait(false);
 
         return result;

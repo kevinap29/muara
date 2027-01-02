@@ -8,11 +8,13 @@ import {
   SSE_ENDPOINT,
   SSE_OAUTH_CLIENTS_REFRESH_DEBOUNCE_MS,
   SSE_REFRESH_DEBOUNCE_MS,
+  SSE_SETTINGS_REFRESH_DEBOUNCE_MS,
   TAB_IDS
 } from '../constants';
 import { extractErrorMessage } from '../helpers/format';
 import type {
   AdminEventEnvelope,
+  AuditActorFilter,
   AuditFilter,
   AuditLogDto,
   AuthGateState,
@@ -23,6 +25,8 @@ import type {
   PatDto,
   ProfileDto,
   SecretRevealState,
+  SettingsResponseDto,
+  SettingValue,
   SseStatus,
   TabId,
   ToastItem,
@@ -49,6 +53,12 @@ export class ConsoleStore {
 
   overview = $state.raw<OverviewDto | null>(null);
   capabilities = $state.raw<CapabilitiesDto | null>(null);
+  settings = $state.raw<SettingsResponseDto | null>(null);
+  settingsLoading = $state(false);
+  settingsSaving = $state(false);
+  settingsResettingKey = $state<string | null>(null);
+  settingsError = $state<string | null>(null);
+  settingsDirtyCount = $state(0);
   upstreams = $state.raw<UpstreamDto[]>([]);
   profiles = $state.raw<ProfileDto[]>([]);
   pats = $state.raw<PatDto[]>([]);
@@ -60,11 +70,13 @@ export class ConsoleStore {
   pausedAuditStream = $state(false);
   pendingAuditEntries = $state.raw<AuditLogDto[]>([]);
   pendingEditOAuthClientId = $state<string | null>(null);
+  auditActorFilter = $state.raw<AuditActorFilter | null>(null);
 
   auditFilter = $state<AuditFilter>({
     upstreamSlug: '',
     profileSlug: '',
-    decision: ''
+    decision: '',
+    search: ''
   });
   auditHasMore = $state(false);
 
@@ -85,6 +97,7 @@ export class ConsoleStore {
   private upstreamRefreshTimer: number | null = null;
   private profileRefreshTimer: number | null = null;
   private oauthClientsRefreshTimer: number | null = null;
+  private settingsRefreshTimer: number | null = null;
   private loginRetryTimer: number | null = null;
   private relativeTickTimer: number | null = null;
   private hashChangeHandler: (() => void) | null = null;
@@ -231,20 +244,37 @@ export class ConsoleStore {
         if (err instanceof ApiError && err.status === 401) throw err;
         return null;
       });
-      const [overview, upstreams, profiles, pats, oauthClients, capabilities, auditCapture] =
-        await Promise.all([
-          api.getOverview(),
-          api.listUpstreams(),
-          api.listProfiles(),
-          api.listPats(),
-          api.listOAuthClients(),
-          capabilitiesPromise,
-          capturePromise
-        ]);
+      let settingsFetchError: string | null = null;
+      const settingsPromise = api.getSettings().catch((err) => {
+        if (err instanceof ApiError && err.status === 401) throw err;
+        settingsFetchError = extractErrorMessage(err);
+        return null;
+      });
+      const [
+        overview,
+        upstreams,
+        profiles,
+        pats,
+        oauthClients,
+        capabilities,
+        auditCapture,
+        settings
+      ] = await Promise.all([
+        api.getOverview(),
+        api.listUpstreams(),
+        api.listProfiles(),
+        api.listPats(),
+        api.listOAuthClients(),
+        capabilitiesPromise,
+        capturePromise,
+        settingsPromise
+      ]);
       if (this.authState !== 'authenticated') return;
       this.overview = overview;
       this.capabilities = capabilities;
       this.auditCapture = auditCapture;
+      this.settings = settings;
+      this.settingsError = settingsFetchError;
       this.upstreams = upstreams;
       this.profiles = profiles;
       this.pats = pats;
@@ -267,6 +297,132 @@ export class ConsoleStore {
       }
     } catch {
       // Background refresh keeps current snapshot on transient failures.
+    }
+  };
+
+  loadCapabilities = async (): Promise<void> => {
+    if (this.authState !== 'authenticated') return;
+    try {
+      const capabilities = await api.getCapabilities();
+      if (this.authState === 'authenticated') {
+        this.capabilities = capabilities;
+      }
+    } catch {
+      // Background refresh keeps current snapshot on transient failures.
+    }
+  };
+
+  setSettingsDirtyCount = (count: number): void => {
+    this.settingsDirtyCount = Math.max(0, count);
+  };
+
+  loadSettings = async (silent = false): Promise<void> => {
+    if (this.authState !== 'authenticated') return;
+    if (!silent) {
+      this.settingsLoading = true;
+      this.settingsError = null;
+    }
+    try {
+      const next = await api.getSettings();
+      if (this.authState !== 'authenticated') return;
+      this.settings = next;
+      this.settingsError = null;
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) return;
+      if (!silent) {
+        this.settingsError = extractErrorMessage(err);
+      }
+    } finally {
+      if (!silent) {
+        this.settingsLoading = false;
+      }
+    }
+  };
+
+  saveSettings = async (
+    updates: Record<string, SettingValue>,
+    confirmSensitive = false
+  ): Promise<boolean> => {
+    if (this.settingsSaving || this.authState !== 'authenticated') return false;
+    const keys = Object.keys(updates);
+    if (keys.length === 0) return false;
+
+    this.settingsSaving = true;
+    this.settingsError = null;
+    try {
+      const next = await api.updateSettings({ updates, confirmSensitive });
+      if (this.authState !== 'authenticated') return false;
+      this.settings = next;
+
+      if (keys.some((k) => k.startsWith('Auth.'))) {
+        await Promise.all([this.loadCapabilities(), this.refreshOverview()]);
+      }
+
+      const updatedSet = new Set(keys);
+      const triggeredPendingRestart = next.settings.some(
+        (item) => updatedSet.has(item.key) && item.pendingRestart
+      );
+
+      this.pushToast(
+        triggeredPendingRestart ? 'warning' : 'success',
+        triggeredPendingRestart
+          ? `Saved ${keys.length} ${keys.length === 1 ? 'setting' : 'settings'}. Restart Muara to apply session limits.`
+          : `Applied ${keys.length} ${keys.length === 1 ? 'setting' : 'settings'} live.`
+      );
+      return true;
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) return false;
+      const msg = extractErrorMessage(err);
+      this.settingsError = msg;
+      this.pushToast('error', msg);
+      return false;
+    } finally {
+      this.settingsSaving = false;
+    }
+  };
+
+  resetSetting = async (key: string): Promise<boolean> => {
+    if (
+      this.settingsSaving ||
+      this.settingsResettingKey !== null ||
+      this.authState !== 'authenticated'
+    ) {
+      return false;
+    }
+
+    this.settingsResettingKey = key;
+    this.settingsError = null;
+    try {
+      const next = await api.resetSetting(key);
+      if (this.authState !== 'authenticated') return false;
+      this.settings = next;
+
+      if (key.startsWith('Auth.')) {
+        await Promise.all([this.loadCapabilities(), this.refreshOverview()]);
+      }
+
+      const updatedItem = next.settings.find((item) => item.key === key);
+      const formattedVal = updatedItem
+        ? Array.isArray(updatedItem.value)
+          ? `${updatedItem.value.length} pattern(s)`
+          : String(updatedItem.value)
+        : '';
+
+      this.pushToast(
+        'success',
+        updatedItem
+          ? `Reset ${key} to ${updatedItem.source} (${formattedVal}).`
+          : `Reset ${key}.`
+      );
+      return true;
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) return false;
+      const msg = extractErrorMessage(err);
+      this.settingsError = msg;
+      this.pushToast('error', msg);
+      return false;
+    } finally {
+      this.settingsResettingKey = null;
     }
   };
 
@@ -403,8 +559,17 @@ export class ConsoleStore {
     }
   };
 
+  setAuditActorFilter = (next: AuditActorFilter | null): void => {
+    this.auditActorFilter = next;
+  };
+
   setAuditFilter = async (next: AuditFilter): Promise<void> => {
-    this.auditFilter = { ...next };
+    this.auditFilter = {
+      upstreamSlug: next.upstreamSlug,
+      profileSlug: next.profileSlug,
+      decision: next.decision,
+      search: next.search ?? ''
+    };
     this.pendingAuditEntries = [];
     await this.loadAudit(true);
   };
@@ -543,6 +708,12 @@ export class ConsoleStore {
     this.secretReveal = null;
     this.overview = null;
     this.capabilities = null;
+    this.settings = null;
+    this.settingsLoading = false;
+    this.settingsSaving = false;
+    this.settingsResettingKey = null;
+    this.settingsError = null;
+    this.settingsDirtyCount = 0;
     this.upstreams = [];
     this.profiles = [];
     this.pats = [];
@@ -554,6 +725,13 @@ export class ConsoleStore {
     this.auditCaptureBusy = false;
     this.auditCaptureClearSeq += 1;
     this.pendingEditOAuthClientId = null;
+    this.auditActorFilter = null;
+    this.auditFilter = {
+      upstreamSlug: '',
+      profileSlug: '',
+      decision: '',
+      search: ''
+    };
     this.auditHasMore = false;
     this.dataError = null;
     this.auditError = null;
@@ -590,6 +768,12 @@ export class ConsoleStore {
       entry.profileSlug !== this.auditFilter.profileSlug.trim()
     ) {
       return;
+    }
+    const serverSearch = (this.auditFilter.search ?? '').trim().toLowerCase();
+    if (serverSearch) {
+      const clientIdMatch = (entry.clientId ?? '').toLowerCase().includes(serverSearch);
+      const actorNameMatch = (entry.actorName ?? '').toLowerCase().includes(serverSearch);
+      if (!clientIdMatch && !actorNameMatch) return;
     }
 
     if (this.pausedAuditStream) {
@@ -644,6 +828,10 @@ export class ConsoleStore {
 
     es.addEventListener('oauth_clients_changed', () => {
       this.scheduleOAuthClientsRefresh();
+    });
+
+    es.addEventListener('settings_changed', () => {
+      this.scheduleSettingsRefresh();
     });
 
     es.addEventListener('audit_entry', (event: Event) => {
@@ -731,6 +919,10 @@ export class ConsoleStore {
       window.clearTimeout(this.sseReconnectTimer);
       this.sseReconnectTimer = null;
     }
+    if (this.settingsRefreshTimer !== null) {
+      window.clearTimeout(this.settingsRefreshTimer);
+      this.settingsRefreshTimer = null;
+    }
     if (this.eventSource) {
       this.eventSource.close();
       this.eventSource = null;
@@ -768,6 +960,17 @@ export class ConsoleStore {
     }, SSE_OAUTH_CLIENTS_REFRESH_DEBOUNCE_MS);
   }
 
+  private scheduleSettingsRefresh(): void {
+    if (this.settingsRefreshTimer !== null) {
+      window.clearTimeout(this.settingsRefreshTimer);
+    }
+    this.settingsRefreshTimer = window.setTimeout(() => {
+      this.settingsRefreshTimer = null;
+      if (this.disposed || this.authState !== 'authenticated') return;
+      void Promise.all([this.loadSettings(true), this.loadCapabilities(), this.refreshOverview()]);
+    }, SSE_SETTINGS_REFRESH_DEBOUNCE_MS);
+  }
+
   private clearRefreshTimers(): void {
     if (this.upstreamRefreshTimer !== null) {
       window.clearTimeout(this.upstreamRefreshTimer);
@@ -780,6 +983,10 @@ export class ConsoleStore {
     if (this.oauthClientsRefreshTimer !== null) {
       window.clearTimeout(this.oauthClientsRefreshTimer);
       this.oauthClientsRefreshTimer = null;
+    }
+    if (this.settingsRefreshTimer !== null) {
+      window.clearTimeout(this.settingsRefreshTimer);
+      this.settingsRefreshTimer = null;
     }
   }
 

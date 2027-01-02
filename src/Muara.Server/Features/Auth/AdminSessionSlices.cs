@@ -27,7 +27,8 @@ public sealed record GetCurrentAdminSessionQuery(string SessionHash) : IRequest<
 
 public sealed class AdminLoginHandler(
     IDbContextFactory<MuaraDbContext> dbContextFactory,
-    IOptions<MuaraOptions> options) : IRequestHandler<AdminLoginCommand, Result<AdminLoginResult>>
+    IOptions<MuaraOptions> options,
+    IGatewaySettingsProvider? settingsProvider = null) : IRequestHandler<AdminLoginCommand, Result<AdminLoginResult>>
 {
     public async Task<Result<AdminLoginResult>> HandleAsync(AdminLoginCommand request, CancellationToken ct = default)
     {
@@ -40,7 +41,7 @@ public sealed class AdminLoginHandler(
         }
 
         var now = DateTimeOffset.UtcNow;
-        var ttlHours = Math.Max(1, options.Value.Auth.AdminSessionTtlHours);
+        var ttlHours = Math.Max(1, settingsProvider?.Current.AdminSessionTtlHours ?? options.Value.Auth.AdminSessionTtlHours);
         var expiresUtc = now.AddHours(ttlHours);
         var sessionToken = TokenCrypto.GenerateAdminSessionToken();
         var csrfNonce = TokenCrypto.GenerateNonce();

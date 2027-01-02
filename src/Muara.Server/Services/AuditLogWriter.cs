@@ -17,7 +17,9 @@ public sealed record AuditLogEntry(
     string? ErrorCode,
     long DurationMs,
     string Summary,
-    string? TransportType = null);
+    string? TransportType = null,
+    string? ClientId = null,
+    string? ActorName = null);
 
 public interface IAuditLogWriter
 {
@@ -50,6 +52,8 @@ public sealed class AuditLogWriter(
             TimestampUtc = now.ToString("O", CultureInfo.InvariantCulture),
             RequestId = Truncate(string.IsNullOrWhiteSpace(entry.RequestId) ? Guid.NewGuid().ToString("N") : entry.RequestId.Trim(), 64),
             ActorType = Truncate(string.IsNullOrWhiteSpace(entry.ActorType) ? ServerConstants.ActorTypes.Anonymous : entry.ActorType.Trim(), 32),
+            ClientId = SanitizeOptionalActorField(entry.ClientId, outputRedactor, 128),
+            ActorName = SanitizeOptionalActorField(entry.ActorName, outputRedactor, 128),
             ProfileSlug = TruncateNullable(entry.ProfileSlug, 64),
             UpstreamSlug = TruncateNullable(entry.UpstreamSlug, 64),
             TransportType = NormalizeTransportType(entry.TransportType),
@@ -84,7 +88,9 @@ public sealed class AuditLogWriter(
             entity.ErrorCode,
             entity.DurationMs,
             entity.Summary,
-            entity.TransportType);
+            entity.TransportType,
+            entity.ClientId,
+            entity.ActorName);
 
         eventBroadcaster.Publish("audit_entry", dto);
     }
@@ -98,6 +104,17 @@ public sealed class AuditLogWriter(
 
         var trimmed = value.Trim();
         return MuaraConstants.TransportTypes.All.Contains(trimmed) ? trimmed : null;
+    }
+
+    private static string? SanitizeOptionalActorField(string? value, IOutputRedactor redactor, int maxLength)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return null;
+        }
+
+        var redacted = redactor.Redact(value.Trim());
+        return TruncateNullable(redacted, maxLength);
     }
 
     private static string Truncate(string value, int maxLength) =>

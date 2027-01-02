@@ -332,50 +332,54 @@ public static class StdioUpstreamPolicy
                 "Stdio working directory contains a broken or unreadable symbolic link.");
         }
 
-        if (allowedWorkingDirs is { Count: > 0 })
+        if (allowedWorkingDirs is null || allowedWorkingDirs.Count == 0)
         {
-            var matchedRoot = false;
-            foreach (var rawRoot in allowedWorkingDirs)
+            return Result<string?>.Failure(
+                MuaraConstants.ErrorCodes.InvalidWorkingDirectory,
+                "No stdio working directories are allowlisted. Configure Muara__Security__AllowedStdioWorkingDirs to permit a working directory.");
+        }
+
+        var matchedRoot = false;
+        foreach (var rawRoot in allowedWorkingDirs)
+        {
+            if (string.IsNullOrWhiteSpace(rawRoot))
             {
-                if (string.IsNullOrWhiteSpace(rawRoot))
-                {
-                    continue;
-                }
-
-                string rootFull;
-                try
-                {
-                    var rootTrimmed = rawRoot.Trim();
-                    if (!Path.IsPathFullyQualified(rootTrimmed))
-                    {
-                        continue;
-                    }
-
-                    rootFull = Path.GetFullPath(rootTrimmed);
-                }
-                catch (Exception ex) when (ex is ArgumentException or PathTooLongException or NotSupportedException)
-                {
-                    continue;
-                }
-
-                if (!TryResolveDirectoryPathWithLinks(rootFull, out var rootResolved))
-                {
-                    continue;
-                }
-
-                if (IsPathWithinRoot(fullPath, rootFull) && IsPathWithinRoot(resolvedPath, rootResolved))
-                {
-                    matchedRoot = true;
-                    break;
-                }
+                continue;
             }
 
-            if (!matchedRoot)
+            string rootFull;
+            try
             {
-                return Result<string?>.Failure(
-                    MuaraConstants.ErrorCodes.InvalidWorkingDirectory,
-                    "Stdio working directory is outside Muara__Security__AllowedStdioWorkingDirs.");
+                var rootTrimmed = rawRoot.Trim();
+                if (!Path.IsPathFullyQualified(rootTrimmed))
+                {
+                    continue;
+                }
+
+                rootFull = Path.GetFullPath(rootTrimmed);
             }
+            catch (Exception ex) when (ex is ArgumentException or PathTooLongException or NotSupportedException)
+            {
+                continue;
+            }
+
+            if (!TryResolveDirectoryPathWithLinks(rootFull, out var rootResolved))
+            {
+                continue;
+            }
+
+            if (IsPathWithinRoot(fullPath, rootFull) && IsPathWithinRoot(resolvedPath, rootResolved))
+            {
+                matchedRoot = true;
+                break;
+            }
+        }
+
+        if (!matchedRoot)
+        {
+            return Result<string?>.Failure(
+                MuaraConstants.ErrorCodes.InvalidWorkingDirectory,
+                "Stdio working directory is outside Muara__Security__AllowedStdioWorkingDirs.");
         }
 
         if (requireExists && !Directory.Exists(resolvedPath))

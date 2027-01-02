@@ -19,6 +19,7 @@ using Muara.Core.Features.Upstreams;
 using Muara.Core.Mediator;
 using Muara.Server.Features.Audit;
 using Muara.Server.Features.Auth;
+using Muara.Server.Features.Settings;
 using Muara.Server.Security;
 using Muara.Server.Services;
 
@@ -43,6 +44,9 @@ public static class AdminEndpoints
 
         api.MapGet("/overview", HandleGetOverviewAsync);
         api.MapGet("/capabilities", HandleGetCapabilities);
+        api.MapGet("/settings", HandleGetSettingsAsync);
+        api.MapPut("/settings", HandleUpdateSettingsAsync);
+        api.MapDelete("/settings", HandleResetSettingAsync);
 
         api.MapGet("/upstreams", HandleGetUpstreamsAsync);
         api.MapGet("/upstreams/{idOrSlug}/tools", HandleGetUpstreamToolsAsync);
@@ -252,65 +256,103 @@ public static class AdminEndpoints
         var windowStart = now.AddHours(-24);
         const int maxTelemetryScanRows = 5_000;
 
+        const int overviewBatchSize = 500;
         var profilesCount = await db.Profiles.AsNoTracking().CountAsync(ct).ConfigureAwait(false);
-        var patRows = await db.Pats
+        var activePatsCount = await db.Pats
             .AsNoTracking()
-            .Where(p => p.RevokedUtc == null)
-            .Select(p => p.ExpiresUtc)
-            .ToListAsync(ct)
+            .CountAsync(p => p.RevokedUtc == null && p.ExpiresUtc == null, ct)
             .ConfigureAwait(false);
-
-        var activePatsCount = 0;
         var expiringPatsCount = 0;
-        foreach (var exp in patRows)
+
+        for (var skip = 0; ; skip += overviewBatchSize)
         {
-            if (exp is null)
+            var patExpiryBatch = await db.Pats
+                .AsNoTracking()
+                .Where(p => p.RevokedUtc == null && p.ExpiresUtc != null)
+                .OrderBy(p => p.Id)
+                .Skip(skip)
+                .Take(overviewBatchSize)
+                .Select(p => p.ExpiresUtc!)
+                .ToListAsync(ct)
+                .ConfigureAwait(false);
+
+            foreach (var exp in patExpiryBatch)
             {
-                activePatsCount++;
-                continue;
+                if (DateTimeOffset.TryParse(exp, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var dto) && dto > now)
+                {
+                    activePatsCount++;
+                    if (dto <= expiringCutoff)
+                    {
+                        expiringPatsCount++;
+                    }
+                }
             }
 
-            if (DateTimeOffset.TryParse(exp, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var dto) && dto > now)
+            if (patExpiryBatch.Count < overviewBatchSize)
             {
-                activePatsCount++;
-                if (dto <= expiringCutoff)
-                {
-                    expiringPatsCount++;
-                }
+                break;
             }
         }
 
-        var oauthClientRows = await db.OAuthClients
+        var activeOAuthClientsCount = await db.OAuthClients
             .AsNoTracking()
-            .Where(c => c.RevokedUtc == null)
-            .Select(c => new { c.IsDynamic, c.ExpiresUtc, c.RedirectUrisJson })
-            .ToListAsync(ct)
+            .CountAsync(c => c.RevokedUtc == null && !c.IsDynamic, ct)
+            .ConfigureAwait(false);
+        var unconfiguredOAuthClientsCount = await db.OAuthClients
+            .AsNoTracking()
+            .CountAsync(
+                c => c.RevokedUtc == null && !c.IsDynamic && (c.RedirectUrisJson == "[]" || c.RedirectUrisJson == ""),
+                ct)
             .ConfigureAwait(false);
 
-        var activeOAuthClientsCount = 0;
-        var unconfiguredOAuthClientsCount = 0;
+        activeOAuthClientsCount += await db.OAuthClients
+            .AsNoTracking()
+            .CountAsync(c => c.RevokedUtc == null && c.IsDynamic && c.ExpiresUtc == null, ct)
+            .ConfigureAwait(false);
+        unconfiguredOAuthClientsCount += await db.OAuthClients
+            .AsNoTracking()
+            .CountAsync(
+                c => c.RevokedUtc == null && c.IsDynamic && c.ExpiresUtc == null && (c.RedirectUrisJson == "[]" || c.RedirectUrisJson == ""),
+                ct)
+            .ConfigureAwait(false);
+
         var expiringOAuthClientsCount = 0;
-        foreach (var client in oauthClientRows)
+        for (var skip = 0; ; skip += overviewBatchSize)
         {
-            var isActive = !client.IsDynamic || !OAuthEndpoints.IsExpiredUtc(client.ExpiresUtc, now);
-            if (!isActive)
+            var dynamicClientBatch = await db.OAuthClients
+                .AsNoTracking()
+                .Where(c => c.RevokedUtc == null && c.IsDynamic && c.ExpiresUtc != null)
+                .OrderBy(c => c.ClientId)
+                .Skip(skip)
+                .Take(overviewBatchSize)
+                .Select(c => new { c.ExpiresUtc, c.RedirectUrisJson })
+                .ToListAsync(ct)
+                .ConfigureAwait(false);
+
+            foreach (var client in dynamicClientBatch)
             {
-                continue;
+                if (OAuthEndpoints.IsExpiredUtc(client.ExpiresUtc, now))
+                {
+                    continue;
+                }
+
+                activeOAuthClientsCount++;
+                if (OAuthClientJsonHelper.DeserializeRedirectUris(client.RedirectUrisJson).Count == 0)
+                {
+                    unconfiguredOAuthClientsCount++;
+                }
+
+                if (DateTimeOffset.TryParse(client.ExpiresUtc, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var expDto) &&
+                    expDto > now &&
+                    expDto <= expiringCutoff)
+                {
+                    expiringOAuthClientsCount++;
+                }
             }
 
-            activeOAuthClientsCount++;
-            if (OAuthClientJsonHelper.DeserializeRedirectUris(client.RedirectUrisJson).Count == 0)
+            if (dynamicClientBatch.Count < overviewBatchSize)
             {
-                unconfiguredOAuthClientsCount++;
-            }
-
-            if (client.IsDynamic &&
-                client.ExpiresUtc is not null &&
-                DateTimeOffset.TryParse(client.ExpiresUtc, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var expDto) &&
-                expDto > now &&
-                expDto <= expiringCutoff)
-            {
-                expiringOAuthClientsCount++;
+                break;
             }
         }
 
@@ -437,10 +479,12 @@ public static class AdminEndpoints
 
     private static IResult HandleGetCapabilities(
         IOptions<MuaraOptions> options,
+        IGatewaySettingsProvider settingsProvider,
         BoundPortsState boundPorts)
     {
         var opts = options.Value;
-        var enableDcr = opts.Auth.EnableDynamicClientRegistration;
+        var settings = settingsProvider.Current;
+        var enableDcr = settings.EnableDynamicClientRegistration;
         var publicBaseUrl = OAuthEndpoints.ResolvePublicBaseUrl(opts, boundPorts);
 
         return Results.Ok(new
@@ -449,11 +493,44 @@ public static class AdminEndpoints
             allowStdioUpstreams = opts.Security.AllowStdioUpstreams,
             allowedStdioCommands = opts.Security.AllowedStdioCommands,
             enableDynamicClientRegistration = enableDcr,
-            maxDynamicOAuthClients = opts.Auth.MaxDynamicOAuthClients,
-            dynamicClientTtlDays = opts.Auth.DynamicClientTtlDays,
-            dcrRateLimitPerMinute = opts.Auth.DcrRateLimitPerMinute,
+            maxDynamicOAuthClients = settings.MaxDynamicOAuthClients,
+            dynamicClientTtlDays = settings.DynamicClientTtlDays,
+            dcrRateLimitPerMinute = settings.DcrRateLimitPerMinute,
             registrationEndpoint = enableDcr ? $"{publicBaseUrl}/oauth/register" : null
         });
+    }
+
+    private static async Task<IResult> HandleGetSettingsAsync(IMediator mediator, CancellationToken ct)
+    {
+        var result = await mediator.SendAsync(new GetSettingsQuery(), ct).ConfigureAwait(false);
+        return result.IsSuccess ? Results.Ok(result.Value) : MapError(result.Error!);
+    }
+
+    private static async Task<IResult> HandleUpdateSettingsAsync(
+        UpdateSettingsRequest? body,
+        HttpContext context,
+        IMediator mediator,
+        CancellationToken ct)
+    {
+        var result = await mediator.SendAsync(
+            new UpdateSettingsCommand(
+                body?.Updates,
+                body?.ConfirmSensitive ?? false,
+                context.TraceIdentifier),
+            ct).ConfigureAwait(false);
+        return result.IsSuccess ? Results.Ok(result.Value) : MapError(result.Error!);
+    }
+
+    private static async Task<IResult> HandleResetSettingAsync(
+        string? key,
+        HttpContext context,
+        IMediator mediator,
+        CancellationToken ct)
+    {
+        var result = await mediator.SendAsync(
+            new ResetSettingCommand(key, context.TraceIdentifier),
+            ct).ConfigureAwait(false);
+        return result.IsSuccess ? Results.Ok(result.Value) : MapError(result.Error!);
     }
 
     private static async Task<IResult> HandleGetUpstreamsAsync(IMediator mediator, CancellationToken ct)
@@ -866,7 +943,7 @@ public static class AdminEndpoints
         CancellationToken ct)
     {
         var result = await mediator.SendAsync(
-            new UpdateOAuthClientCommand(clientId, body.ClientName, body.RedirectUris, body.AllowedProfileSlug),
+            new UpdateOAuthClientCommand(clientId, body.ClientName, body.RedirectUris, body.AllowedProfileSlug, body.GrantTypes),
             ct).ConfigureAwait(false);
         return result.IsSuccess ? Results.Ok(result.Value) : MapError(result.Error!);
     }
@@ -952,6 +1029,7 @@ public static class AdminEndpoints
         string? upstreamSlug,
         string? profileSlug,
         string? decision,
+        string? search,
         IMediator mediator,
         CancellationToken ct)
     {
@@ -961,7 +1039,8 @@ public static class AdminEndpoints
                 BeforeUtc: beforeUtc,
                 UpstreamSlug: upstreamSlug,
                 ProfileSlug: profileSlug,
-                Decision: decision),
+                Decision: decision,
+                Search: search),
             ct).ConfigureAwait(false);
 
         return result.IsSuccess ? Results.Ok(result.Value) : MapError(result.Error!);
@@ -1070,6 +1149,9 @@ public static class AdminEndpoints
         var statusCode = error.ErrorCode switch
         {
             MuaraConstants.ErrorCodes.ValidationFailed => StatusCodes.Status400BadRequest,
+            MuaraConstants.ErrorCodes.SettingReadOnly => StatusCodes.Status400BadRequest,
+            MuaraConstants.ErrorCodes.UnknownSettingKey => StatusCodes.Status400BadRequest,
+            MuaraConstants.ErrorCodes.SensitiveConfirmationRequired => StatusCodes.Status400BadRequest,
             MuaraConstants.ErrorCodes.SsrfBlocked => StatusCodes.Status400BadRequest,
             MuaraConstants.ErrorCodes.StdioCommandBlocked => StatusCodes.Status400BadRequest,
             MuaraConstants.ErrorCodes.InvalidWorkingDirectory => StatusCodes.Status400BadRequest,
@@ -1109,7 +1191,8 @@ public static class AdminEndpoints
     public sealed record UpdateOAuthClientRequest(
         string ClientName,
         IReadOnlyList<string> RedirectUris,
-        string? AllowedProfileSlug = null);
+        string? AllowedProfileSlug = null,
+        IReadOnlyList<string>? GrantTypes = null);
     public sealed record SetAuditCaptureRequest(bool Enabled, int? DurationMinutes = null);
     public sealed record UpstreamToolInspectorItem(
         string Name,

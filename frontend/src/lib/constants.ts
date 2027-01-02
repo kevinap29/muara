@@ -16,7 +16,14 @@ export const MAX_CALL_TIMEOUT_SEC = 600;
 export const AUDIT_PAGE_SIZE = 50;
 export const MAX_AUDIT_ITEMS = 200;
 
-export const TAB_IDS: ReadonlyArray<string> = ['overview', 'upstreams', 'profiles', 'auth', 'audit'];
+export const TAB_IDS: ReadonlyArray<string> = [
+  'overview',
+  'upstreams',
+  'profiles',
+  'auth',
+  'audit',
+  'settings'
+];
 export const PROFILE_UPSTREAM_CHIP_CAP = 6;
 export const DEFAULT_CAPTURE_DURATION_MIN = 15;
 export const RELATIVE_TIME_TICK_MS = 30000;
@@ -25,6 +32,13 @@ export const SSE_ENDPOINT = '/admin/api/events';
 export const SSE_BACKOFF_MS = [2000, 5000, 15000, 30000] as const;
 export const SSE_REFRESH_DEBOUNCE_MS = 350;
 export const SSE_OAUTH_CLIENTS_REFRESH_DEBOUNCE_MS = 500;
+export const SSE_SETTINGS_REFRESH_DEBOUNCE_MS = 400;
+
+export const OAUTH_GRANT_AUTHORIZATION_CODE = 'authorization_code';
+export const OAUTH_GRANT_REFRESH_TOKEN = 'refresh_token';
+
+export const MAX_REDIRECT_URI_PATTERNS = 50;
+export const MAX_REDIRECT_URI_PATTERN_LENGTH = 256;
 
 export const TRANSPORT_TYPE_OPTIONS: ReadonlyArray<{
   value: TransportType;

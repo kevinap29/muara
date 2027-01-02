@@ -21,7 +21,8 @@ public sealed record OAuthClientDto(
     DateTimeOffset? RevokedUtc,
     bool IsDynamic = false,
     string TokenEndpointAuthMethod = "none",
-    DateTimeOffset? ExpiresUtc = null);
+    DateTimeOffset? ExpiresUtc = null,
+    IReadOnlyList<string>? GrantTypes = null);
 
 public sealed record CreateOAuthClientResult(OAuthClientDto Client, string? ClientSecret);
 
@@ -31,13 +32,15 @@ public sealed record CreateOAuthClientCommand(
     string ClientName,
     IReadOnlyList<string> RedirectUris,
     string? AllowedProfileSlug = null,
-    bool Confidential = false) : IRequest<Result<CreateOAuthClientResult>>;
+    bool Confidential = false,
+    IReadOnlyList<string>? GrantTypes = null) : IRequest<Result<CreateOAuthClientResult>>;
 
 public sealed record UpdateOAuthClientCommand(
     string ClientId,
     string ClientName,
     IReadOnlyList<string> RedirectUris,
-    string? AllowedProfileSlug = null) : IRequest<Result<OAuthClientDto>>;
+    string? AllowedProfileSlug = null,
+    IReadOnlyList<string>? GrantTypes = null) : IRequest<Result<OAuthClientDto>>;
 
 public sealed record ListOAuthClientsQuery : IRequest<Result<IReadOnlyList<OAuthClientDto>>>;
 
@@ -121,21 +124,32 @@ public sealed class DeleteOAuthClientCommandValidator : AbstractValidator<Delete
 
 public sealed class CreateOAuthClientHandler(
     IDbContextFactory<MuaraDbContext> dbContextFactory,
-    IOptions<MuaraOptions> options) : IRequestHandler<CreateOAuthClientCommand, Result<CreateOAuthClientResult>>
+    IOptions<MuaraOptions> options,
+    IGatewaySettingsProvider? settingsProvider = null) : IRequestHandler<CreateOAuthClientCommand, Result<CreateOAuthClientResult>>
 {
     public async Task<Result<CreateOAuthClientResult>> HandleAsync(
         CreateOAuthClientCommand request,
         CancellationToken ct = default)
     {
+        var allowedPatterns = settingsProvider?.Current.AllowedRedirectUriPatterns ?? options.Value.Auth.AllowedRedirectUriPatterns;
         var urisResult = OAuthClientJsonHelper.ValidateAndDeduplicateRedirectUris(
             request.RedirectUris,
-            options.Value.Auth.AllowedRedirectUriPatterns);
+            allowedPatterns);
         if (urisResult.IsFailure)
         {
             return Result<CreateOAuthClientResult>.Failure(urisResult.Error!);
         }
 
+        var grantTypesResult = OAuthClientJsonHelper.ValidateAndNormalizeGrantTypes(
+            request.GrantTypes,
+            OAuthClientJsonHelper.DefaultGrantTypes);
+        if (grantTypesResult.IsFailure)
+        {
+            return Result<CreateOAuthClientResult>.Failure(grantTypesResult.Error!);
+        }
+
         var validatedUris = urisResult.Value!;
+        var validatedGrants = grantTypesResult.Value!;
 
         var allowedProfileSlug = string.IsNullOrWhiteSpace(request.AllowedProfileSlug)
             ? null
@@ -165,6 +179,7 @@ public sealed class CreateOAuthClientHandler(
             ClientName = request.ClientName.Trim(),
             ClientSecretHash = plaintextSecret is null ? null : TokenCrypto.ComputeSha256Hex(plaintextSecret),
             RedirectUrisJson = JsonSerializer.Serialize(validatedUris),
+            GrantTypesJson = JsonSerializer.Serialize(validatedGrants),
             AllowedProfileSlug = allowedProfileSlug,
             IsDynamic = false,
             TokenEndpointAuthMethod = request.Confidential ? "client_secret_post" : "none",
@@ -187,7 +202,8 @@ public sealed class CreateOAuthClientHandler(
             null,
             entity.IsDynamic,
             entity.TokenEndpointAuthMethod,
-            null);
+            null,
+            validatedGrants);
 
         return Result<CreateOAuthClientResult>.Success(new CreateOAuthClientResult(dto, plaintextSecret));
     }
@@ -214,6 +230,7 @@ public sealed class ListOAuthClientsHandler(
                 c.ClientName,
                 HasClientSecret = c.ClientSecretHash != null,
                 c.RedirectUrisJson,
+                c.GrantTypesJson,
                 c.AllowedProfileSlug,
                 c.IsDynamic,
                 c.TokenEndpointAuthMethod,
@@ -234,7 +251,8 @@ public sealed class ListOAuthClientsHandler(
             ParseNullableUtc(c.RevokedUtc),
             c.IsDynamic,
             c.TokenEndpointAuthMethod,
-            ParseNullableUtc(c.ExpiresUtc))).ToList();
+            ParseNullableUtc(c.ExpiresUtc),
+            OAuthClientJsonHelper.DeserializeGrantTypes(c.GrantTypesJson))).ToList();
 
         return Result<IReadOnlyList<OAuthClientDto>>.Success(dtos);
     }
@@ -358,15 +376,17 @@ public sealed class RevokeOAuthClientHandler(
 
 public sealed class UpdateOAuthClientHandler(
     IDbContextFactory<MuaraDbContext> dbContextFactory,
-    IOptions<MuaraOptions> options) : IRequestHandler<UpdateOAuthClientCommand, Result<OAuthClientDto>>
+    IOptions<MuaraOptions> options,
+    IGatewaySettingsProvider? settingsProvider = null) : IRequestHandler<UpdateOAuthClientCommand, Result<OAuthClientDto>>
 {
     public async Task<Result<OAuthClientDto>> HandleAsync(
         UpdateOAuthClientCommand request,
         CancellationToken ct = default)
     {
+        var allowedPatterns = settingsProvider?.Current.AllowedRedirectUriPatterns ?? options.Value.Auth.AllowedRedirectUriPatterns;
         var urisResult = OAuthClientJsonHelper.ValidateAndDeduplicateRedirectUris(
             request.RedirectUris,
-            options.Value.Auth.AllowedRedirectUriPatterns);
+            allowedPatterns);
         if (urisResult.IsFailure)
         {
             return Result<OAuthClientDto>.Failure(urisResult.Error!);
@@ -386,6 +406,7 @@ public sealed class UpdateOAuthClientHandler(
             {
                 c.ClientId,
                 HasClientSecret = c.ClientSecretHash != null,
+                c.GrantTypesJson,
                 c.IsDynamic,
                 c.TokenEndpointAuthMethod,
                 c.ExpiresUtc,
@@ -431,6 +452,17 @@ public sealed class UpdateOAuthClientHandler(
             }
         }
 
+        var existingGrants = OAuthClientJsonHelper.DeserializeGrantTypes(existing.GrantTypesJson);
+        var grantTypesResult = OAuthClientJsonHelper.ValidateAndNormalizeGrantTypes(
+            request.GrantTypes,
+            existingGrants);
+        if (grantTypesResult.IsFailure)
+        {
+            return Result<OAuthClientDto>.Failure(grantTypesResult.Error!);
+        }
+
+        var validatedGrants = grantTypesResult.Value!;
+        var grantTypesJson = JsonSerializer.Serialize(validatedGrants);
         var redirectUrisJson = JsonSerializer.Serialize(validatedUris);
         var updated = await db.OAuthClients
             .Where(c => c.ClientId == request.ClientId && c.RevokedUtc == null && !c.IsDynamic)
@@ -438,6 +470,7 @@ public sealed class UpdateOAuthClientHandler(
                 setters => setters
                     .SetProperty(c => c.ClientName, clientName)
                     .SetProperty(c => c.RedirectUrisJson, redirectUrisJson)
+                    .SetProperty(c => c.GrantTypesJson, grantTypesJson)
                     .SetProperty(c => c.AllowedProfileSlug, allowedProfileSlug),
                 ct)
             .ConfigureAwait(false);
@@ -475,7 +508,8 @@ public sealed class UpdateOAuthClientHandler(
             RevokedUtc: null,
             existing.IsDynamic,
             existing.TokenEndpointAuthMethod,
-            expiresUtc));
+            expiresUtc,
+            validatedGrants));
     }
 }
 
@@ -530,6 +564,104 @@ public sealed class DeleteOAuthClientHandler(
 
 public static class OAuthClientJsonHelper
 {
+    public static readonly IReadOnlyList<string> DefaultGrantTypes = ["authorization_code", "refresh_token"];
+    private static readonly IReadOnlyList<string> FailClosedGrantTypes = ["authorization_code"];
+
+    public static readonly IReadOnlySet<string> AllowedGrantTypes = new HashSet<string>(StringComparer.Ordinal)
+    {
+        "authorization_code",
+        "refresh_token"
+    };
+
+    public static Result<IReadOnlyList<string>> ValidateAndNormalizeGrantTypes(
+        IReadOnlyList<string>? grantTypes,
+        IReadOnlyList<string> defaultIfNull)
+    {
+        if (grantTypes is null)
+        {
+            return Result<IReadOnlyList<string>>.Success(defaultIfNull);
+        }
+
+        if (grantTypes.Count == 0 || grantTypes.Count > 8)
+        {
+            return Result<IReadOnlyList<string>>.Failure(
+                MuaraConstants.ErrorCodes.ValidationFailed,
+                "grantTypes must contain 'authorization_code' and optionally 'refresh_token'.");
+        }
+
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var raw in grantTypes)
+        {
+            var trimmed = raw?.Trim() ?? string.Empty;
+            if (trimmed.Length == 0 || !AllowedGrantTypes.Contains(trimmed))
+            {
+                return Result<IReadOnlyList<string>>.Failure(
+                    MuaraConstants.ErrorCodes.ValidationFailed,
+                    "grantTypes may only contain 'authorization_code' and 'refresh_token'.");
+            }
+
+            seen.Add(trimmed);
+        }
+
+        if (!seen.Contains("authorization_code"))
+        {
+            return Result<IReadOnlyList<string>>.Failure(
+                MuaraConstants.ErrorCodes.ValidationFailed,
+                "grantTypes must include 'authorization_code'.");
+        }
+
+        var normalized = seen.Contains("refresh_token")
+            ? new[] { "authorization_code", "refresh_token" }
+            : new[] { "authorization_code" };
+
+        return Result<IReadOnlyList<string>>.Success(normalized);
+    }
+
+    public static IReadOnlyList<string> DeserializeGrantTypes(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json))
+        {
+            return FailClosedGrantTypes;
+        }
+
+        try
+        {
+            var parsed = JsonSerializer.Deserialize<List<string>>(json);
+            if (parsed is null || parsed.Count == 0)
+            {
+                return FailClosedGrantTypes;
+            }
+
+            var hasAuthCode = false;
+            var hasRefreshToken = false;
+            foreach (var raw in parsed)
+            {
+                if (string.Equals(raw, "authorization_code", StringComparison.Ordinal))
+                {
+                    hasAuthCode = true;
+                }
+                else if (string.Equals(raw, "refresh_token", StringComparison.Ordinal))
+                {
+                    hasRefreshToken = true;
+                }
+            }
+
+            if (!hasAuthCode)
+            {
+                return FailClosedGrantTypes;
+            }
+
+            return hasRefreshToken ? DefaultGrantTypes : FailClosedGrantTypes;
+        }
+        catch (JsonException)
+        {
+            return FailClosedGrantTypes;
+        }
+    }
+
+    public static bool HasRefreshTokenGrant(string? grantTypesJson) =>
+        DeserializeGrantTypes(grantTypesJson).Contains("refresh_token", StringComparer.Ordinal);
+
     public static Result<IReadOnlyList<string>> ValidateAndDeduplicateRedirectUris(
         IReadOnlyList<string> redirectUris,
         IReadOnlyList<string> allowedPatterns)
@@ -607,6 +739,7 @@ public static class OAuthClientBootstrap
             ClientName = ServerConstants.DefaultOAuthClientName,
             ClientSecretHash = null,
             RedirectUrisJson = "[]",
+            GrantTypesJson = JsonSerializer.Serialize(OAuthClientJsonHelper.DefaultGrantTypes),
             AllowedProfileSlug = null,
             CreatedUtc = DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture),
             RevokedUtc = null

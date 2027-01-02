@@ -11,6 +11,7 @@
   import OverviewTab from './lib/components/OverviewTab.svelte';
   import ProfilesTab from './lib/components/ProfilesTab.svelte';
   import SecretRevealDialog from './lib/components/SecretRevealDialog.svelte';
+  import SettingsTab from './lib/components/SettingsTab.svelte';
   import UpstreamsTab from './lib/components/UpstreamsTab.svelte';
   import { consoleStore } from './lib/state/console.svelte';
   import type { ToastItem } from './lib/types';
@@ -86,9 +87,13 @@
       <svelte:boundary failed={tabError} onerror={reportBoundaryError}>
         <AuthConnectorsTab />
       </svelte:boundary>
-    {:else}
+    {:else if consoleStore.activeTab === 'audit'}
       <svelte:boundary failed={tabError} onerror={reportBoundaryError}>
         <LiveAuditTab />
+      </svelte:boundary>
+    {:else}
+      <svelte:boundary failed={tabError} onerror={reportBoundaryError}>
+        <SettingsTab />
       </svelte:boundary>
     {/if}
   </AppShell>

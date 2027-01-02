@@ -323,7 +323,9 @@ public static class StdioGatewayHost
                     profileSlug,
                     toolName,
                     args,
-                    ct).ConfigureAwait(false);
+                    ct,
+                    clientId: null,
+                    actorName: "stdio").ConfigureAwait(false);
             });
     }
 }

@@ -3,9 +3,49 @@ export type TransportType = 'streamable_http' | 'stdio';
 export type ToolPrefixMode = 'none' | 'prefix' | 'auto';
 export type HealthState = 'unknown' | 'online' | 'degraded' | 'offline' | 'paused';
 export type AuditDecision = 'allow' | 'deny' | 'error';
-export type TabId = 'overview' | 'upstreams' | 'profiles' | 'auth' | 'audit';
+export type TabId = 'overview' | 'upstreams' | 'profiles' | 'auth' | 'audit' | 'settings';
 export type SseStatus = 'disconnected' | 'connecting' | 'connected' | 'reconnecting';
 export type AuthGateState = 'checking' | 'unauthenticated' | 'authenticated';
+
+export type SettingSource = 'default' | 'env' | 'db';
+export type SettingValueType = 'int' | 'bool' | 'string_array';
+export type SettingTier = 'live' | 'sensitive' | 'restart';
+export type SettingCategory = 'proxy' | 'auth';
+export type SettingValue = number | boolean | string[];
+
+export interface SettingItemDto {
+  key: string;
+  category: SettingCategory;
+  tier: SettingTier;
+  value: SettingValue;
+  effectiveDefault: SettingValue;
+  source: SettingSource;
+  valueType: SettingValueType;
+  min: number | null;
+  max: number | null;
+  requiresRestart: boolean;
+  pendingRestart: boolean;
+  sensitive: boolean;
+  readOnly: boolean;
+  description: string;
+}
+
+export interface ReadOnlySecurityItemDto {
+  key: string;
+  value: string;
+  source: 'default' | 'env';
+}
+
+export interface SettingsResponseDto {
+  settings: SettingItemDto[];
+  readOnlySecurity: ReadOnlySecurityItemDto[];
+  hasPendingRestart: boolean;
+}
+
+export interface UpdateSettingsRequest {
+  updates: Record<string, SettingValue>;
+  confirmSensitive?: boolean;
+}
 
 export interface AdminSessionDto {
   authenticated: boolean;
@@ -195,6 +235,7 @@ export interface OAuthClientDto {
   expiresUtc?: string | null;
   createdUtc: string;
   revokedUtc: string | null;
+  grantTypes: string[];
 }
 
 export interface CreateOAuthClientRequest {
@@ -202,12 +243,14 @@ export interface CreateOAuthClientRequest {
   redirectUris: string[];
   allowedProfileSlug: string | null;
   confidential: boolean;
+  grantTypes?: string[];
 }
 
 export interface UpdateOAuthClientRequest {
   clientName: string;
   redirectUris: string[];
   allowedProfileSlug: string | null;
+  grantTypes?: string[];
 }
 
 export interface CreateOAuthClientResult {
@@ -233,12 +276,21 @@ export interface AuditLogDto {
   errorCode: string | null;
   durationMs: number;
   summary: string;
+  clientId: string | null;
+  actorName: string | null;
 }
 
 export interface AuditFilter {
   upstreamSlug: string;
   profileSlug: string;
   decision: string;
+  search?: string;
+}
+
+export interface AuditActorFilter {
+  label: string;
+  queryValue: string;
+  serverSearch: string;
 }
 
 export interface LiveAuditCaptureStatusDto {

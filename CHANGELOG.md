@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2027-01-02
+
+### Added
+- **DB-First Migration `v3` (`db/migrations/003_v030_settings_and_audit_clients.sql`, `PRAGMA user_version = 3`):**
+  - Additive, zero-rebuild SQLite migration adding `settings (key, value_json, updated_utc)`, `oauth_clients.grant_types_json` (`NOT NULL DEFAULT '["authorization_code","refresh_token"]'`), `audit_logs.client_id`, `audit_logs.actor_name`, and partial index `ix_audit_logs_client_ts`.
+- **Live-Apply Runtime Settings (`GatewaySettings.cs`, `GatewaySettingsProvider.cs`, `SettingsSlices.cs`, `AdminEndpoints.cs`):**
+  - Lock-free `IGatewaySettingsProvider` (`Volatile.Read`/`Volatile.Write`, serialized reload gate, corrupt-row fallback without raw `ex.Message`) with `Default -> .env -> SQLite` precedence across `14` allowlisted keys (`7` safe live-apply, `5` sensitive live-apply requiring `confirmSensitive: true` + audit log, `2` restart-required `Proxy.SessionIdleMinutes` & `Proxy.MaxIdleSessionCount` synced to `HttpServerTransportOptions` and `McpSessionRegistry` at boot).
+  - Strictly `:8201` + CSRF endpoints `GET /admin/api/settings`, `PUT /admin/api/settings` (atomic single-tx batch, duplicate trimmed key rejection, hard-reject on `Host.*`/`Security.*`), and `DELETE /admin/api/settings?key={key}` emitting `settings.update`/`settings.reset` audit rows and zero-payload SSE `"settings_changed"`, plus `readOnlySecurity` posture readout (`MasterKey`/`OwnerPassphraseHash` presence-only `"configured"`/`"missing"`).
+  - Refactored `UpstreamCircuitBreaker`, `UpstreamHealthProbeService` (immediate linked-CTS wakeup on interval shrink), `DcrRateLimiter` (live `Func<int>` limit without wiping IPv6 `/64` buckets), `StdioUpstreamClient`, `UpstreamSessionPool`, `OAuthEndpoints`, `OAuthClientSlices`, `AdminSessionSlices`, and `HandleGetCapabilities` to consume live snapshots.
+- **Per-Client OAuth `grant_types` Enforcement (`OAuthEndpoints.cs`, `OAuthClientSlices.cs`):**
+  - Persists validated `grant_types` on DCR and Admin CRUD (`OAuthClientDto.grantTypes`), omits/skips persisting `refresh_token` when a client only permits `authorization_code`, rejects disallowed `grant_type=refresh_token` exchanges with HTTP `400 {"error":"unauthorized_client"}` + audit `deny`, and fails closed to `["authorization_code"]` on corrupt DB JSON.
+- **Audit Log Actor Attribution (`PublicMcpEndpoints.cs`, `AuditLogWriter.cs`, `AuditSlices.cs`, `StdioGatewayHost.cs`):**
+  - Captures redacted `client_id` (OAuth `client_id` or PAT `id`) and `actor_name` snapshot (`<= 128` chars, survives client/PAT deletion; `"stdio"` for local stdio) on SQLite rows and SSE `"audit_entry"`, plus escaped `LIKE` `?search=` query support on `GET /admin/api/audit`.
+- **Dashboard 6th Tab (`SettingsTab.svelte`) & Design System Canon (`docs/DESIGN.md`):**
+  - Added `Settings` tab (`#settings`, 5 dynamic sections, sticky dirty-save bar, `pendingRestart` banner, `<dialog {@attach}>` sensitive confirm modal, per-key `Reset` for `source === 'db'`, live SSE `settings_changed` sync), inline `grantTypes` chips & checkboxes on `OAuthClientsSection`, clickable actor filter pills & combined search on `LiveAuditTab`, and `docs/DESIGN.md` single source of truth for Obsidian Zinc dark-only UI and `_prototypes/dashboard.html`.
+
+### Changed & Fixed
+- **Fail-Closed `AllowedStdioWorkingDirs` (`StdioUpstreamPolicy.cs`):** Rejects non-empty `workingDir` when `Muara__Security__AllowedStdioWorkingDirs` is empty (`INVALID_WORKING_DIRECTORY`).
+- **Hardening Carry-Overs (`PublicMcpEndpoints.cs`, `LiveAuditPayloadBuffer.cs`, `AdminEndpoints.cs`):** Serialized `SseKeepaliveResponseBodyFeature` async writes/flushes with `SemaphoreSlim(1, 1)` + post-dispose guard and restored original `IHttpResponseBodyFeature` in `finally`; replaced bare `catch` blocks in `LiveAuditPayloadBuffer` with safe `ex.GetType().Name` debug logs; replaced unbounded `.ToListAsync()` on `Pats`/`OAuthClients` inside `HandleGetOverviewAsync` with SQL `CountAsync` + bounded paged expiry checks.
+- Bumped SemVer from `0.2.3` to `0.3.0` across code, `frontend/package*.json`, `deploy/`, `bug_report.yml`, and docs (`120/120` passing Release xUnit tests, `0` leaks; `ModelContextProtocol.AspNetCore 1.4.2` & `typescript ^6.0.3` pinned).
+
 ## [0.2.3] - 2027-01-01
 
 ### Fixed

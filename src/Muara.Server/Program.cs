@@ -4,6 +4,7 @@ using Muara.Core.Data;
 using Muara.Server;
 using Muara.Server.Cli;
 using Muara.Server.Features.Auth;
+using Muara.Server.Services;
 using Muara.Server.Stdio;
 
 if (CliCommands.IsStdioCommand(args))
@@ -39,6 +40,9 @@ await using (app)
 {
     var schemaInitializer = app.Services.GetRequiredService<IDbFirstSchemaInitializer>();
     await schemaInitializer.InitializeAsync().ConfigureAwait(false);
+
+    var settingsProvider = app.Services.GetRequiredService<GatewaySettingsProvider>();
+    await settingsProvider.ReloadAsync().ConfigureAwait(false);
 
     var dbContextFactory = app.Services.GetRequiredService<Microsoft.EntityFrameworkCore.IDbContextFactory<MuaraDbContext>>();
     await OAuthClientBootstrap.EnsureDefaultClientAsync(dbContextFactory).ConfigureAwait(false);

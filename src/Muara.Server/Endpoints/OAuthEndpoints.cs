@@ -96,6 +96,7 @@ public static class OAuthEndpoints
 
         endpoints.MapGet("/.well-known/oauth-authorization-server", (
             IOptions<MuaraOptions> options,
+            IGatewaySettingsProvider settingsProvider,
             BoundPortsState boundPorts) =>
         {
             var baseUrl = ResolvePublicBaseUrl(options.Value, boundPorts);
@@ -112,7 +113,7 @@ public static class OAuthEndpoints
                 ["scopes_supported"] = new[] { ServerConstants.DefaultOAuthScope }
             };
 
-            if (options.Value.Auth.EnableDynamicClientRegistration)
+            if (settingsProvider.Current.EnableDynamicClientRegistration)
             {
                 metadata["registration_endpoint"] = $"{baseUrl}/oauth/register";
             }
@@ -137,13 +138,14 @@ public static class OAuthEndpoints
         AdminEventBroadcaster eventBroadcaster,
         ILoggerFactory loggerFactory,
         IOptions<MuaraOptions> options,
+        IGatewaySettingsProvider settingsProvider,
         CancellationToken ct)
     {
         SetNoStoreHeaders(context.Response);
 
         var logger = loggerFactory.CreateLogger("Muara.OAuthEndpoints");
-        var authOptions = options.Value.Auth;
-        if (!authOptions.EnableDynamicClientRegistration)
+        var settings = settingsProvider.Current;
+        if (!settings.EnableDynamicClientRegistration)
         {
             logger.LogDebug("Dynamic client registration rejected: DCR is disabled ({TraceId}).", context.TraceIdentifier);
             return OAuthError(
@@ -163,15 +165,15 @@ public static class OAuthEndpoints
                 "Dynamic client registration rate limit exceeded.");
         }
 
-        var parsed = await TryParseDcrRequestAsync(context.Request, authOptions.AllowedRedirectUriPatterns, ct)
+        var parsed = await TryParseDcrRequestAsync(context.Request, settings.AllowedRedirectUriPatterns, ct)
             .ConfigureAwait(false);
         if (!parsed.Success)
         {
             return OAuthError(StatusCodes.Status400BadRequest, parsed.ErrorCode!, parsed.ErrorDescription!);
         }
 
-        var maxClients = Math.Max(0, authOptions.MaxDynamicOAuthClients);
-        var ttlDays = Math.Clamp(authOptions.DynamicClientTtlDays, 1, 365);
+        var maxClients = Math.Max(0, settings.MaxDynamicOAuthClients);
+        var ttlDays = Math.Clamp(settings.DynamicClientTtlDays, 1, 365);
         var now = DateTimeOffset.UtcNow;
         var expiresUtc = now.AddDays(ttlDays);
         var isConfidential = !string.Equals(parsed.TokenEndpointAuthMethod, "none", StringComparison.Ordinal);
@@ -295,6 +297,7 @@ public static class OAuthEndpoints
             ClientName = parsed.ClientName!,
             ClientSecretHash = clientSecret is null ? null : TokenCrypto.ComputeSha256Hex(clientSecret),
             RedirectUrisJson = JsonSerializer.Serialize(parsed.RedirectUris),
+            GrantTypesJson = JsonSerializer.Serialize(parsed.GrantTypes),
             AllowedProfileSlug = null,
             IsDynamic = true,
             TokenEndpointAuthMethod = parsed.TokenEndpointAuthMethod!,
@@ -540,6 +543,7 @@ public static class OAuthEndpoints
         IDbContextFactory<MuaraDbContext> dbContextFactory,
         AuthRateLimiter rateLimiter,
         IOptions<MuaraOptions> options,
+        IGatewaySettingsProvider settingsProvider,
         BoundPortsState boundPorts,
         CancellationToken ct)
     {
@@ -560,7 +564,13 @@ public static class OAuthEndpoints
             CodeChallengeMethod: context.Request.Query["code_challenge_method"].ToString(),
             Resource: context.Request.Query["resource"].ToString());
 
-        var validated = await ValidateAuthorizeRequestAsync(req, dbContextFactory, options.Value, boundPorts, ct)
+        var validated = await ValidateAuthorizeRequestAsync(
+                req,
+                dbContextFactory,
+                options.Value,
+                settingsProvider.Current.AllowedRedirectUriPatterns,
+                boundPorts,
+                ct)
             .ConfigureAwait(false);
 
         if (!validated.Success)
@@ -591,6 +601,7 @@ public static class OAuthEndpoints
         AuthRateLimiter rateLimiter,
         IAuditLogWriter auditLogWriter,
         IOptions<MuaraOptions> options,
+        IGatewaySettingsProvider settingsProvider,
         BoundPortsState boundPorts,
         CancellationToken ct)
     {
@@ -635,7 +646,13 @@ public static class OAuthEndpoints
             CodeChallengeMethod: form["code_challenge_method"].ToString(),
             Resource: form["resource"].ToString());
 
-        var validated = await ValidateAuthorizeRequestAsync(req, dbContextFactory, options.Value, boundPorts, ct)
+        var validated = await ValidateAuthorizeRequestAsync(
+                req,
+                dbContextFactory,
+                options.Value,
+                settingsProvider.Current.AllowedRedirectUriPatterns,
+                boundPorts,
+                ct)
             .ConfigureAwait(false);
 
         if (!validated.Success)
@@ -762,7 +779,9 @@ public static class OAuthEndpoints
         HttpContext context,
         IDbContextFactory<MuaraDbContext> dbContextFactory,
         AuthRateLimiter rateLimiter,
+        IAuditLogWriter auditLogWriter,
         IOptions<MuaraOptions> options,
+        IGatewaySettingsProvider settingsProvider,
         BoundPortsState boundPorts,
         CancellationToken ct)
     {
@@ -792,58 +811,87 @@ public static class OAuthEndpoints
             return OAuthError(clientAuth.StatusCode, clientAuth.ErrorCode!, clientAuth.ErrorDescription!);
         }
 
-        await using var db = await dbContextFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
-        var client = await db.OAuthClients
-            .AsNoTracking()
-            .FirstOrDefaultAsync(c => c.ClientId == clientAuth.ClientId && c.RevokedUtc == null, ct)
-            .ConfigureAwait(false);
-
-        if (client is null || IsClientExpired(client, DateTimeOffset.UtcNow) || !ValidateClientAuthentication(client, clientAuth))
-        {
-            if (RecordFailureAndCheckLimit(rateLimiter, ipKey, context) is { } limited)
-            {
-                return limited;
-            }
-
-            context.Response.Headers.WWWAuthenticate = "Basic realm=\"muara\"";
-            return OAuthError(StatusCodes.Status401Unauthorized, "invalid_client", "Client authentication failed.");
-        }
-
+        OAuthClientEntity? client;
         var grantType = form["grant_type"].ToString();
         var rawResource = form["resource"].ToString();
         var baseUrl = ResolvePublicBaseUrl(options.Value, boundPorts);
+        var settings = settingsProvider.Current;
 
-        if (string.Equals(grantType, "authorization_code", StringComparison.Ordinal))
+        await using (var db = await dbContextFactory.CreateDbContextAsync(ct).ConfigureAwait(false))
         {
-            return await HandleAuthorizationCodeGrantAsync(
-                context,
-                db,
-                client,
-                form,
-                rawResource,
-                baseUrl,
-                options.Value,
-                rateLimiter,
-                ipKey,
-                ct).ConfigureAwait(false);
+            client = await db.OAuthClients
+                .AsNoTracking()
+                .FirstOrDefaultAsync(c => c.ClientId == clientAuth.ClientId && c.RevokedUtc == null, ct)
+                .ConfigureAwait(false);
+
+            if (client is null || IsClientExpired(client, DateTimeOffset.UtcNow) || !ValidateClientAuthentication(client, clientAuth))
+            {
+                if (RecordFailureAndCheckLimit(rateLimiter, ipKey, context) is { } limited)
+                {
+                    return limited;
+                }
+
+                context.Response.Headers.WWWAuthenticate = "Basic realm=\"muara\"";
+                return OAuthError(StatusCodes.Status401Unauthorized, "invalid_client", "Client authentication failed.");
+            }
+
+            if (string.Equals(grantType, "authorization_code", StringComparison.Ordinal))
+            {
+                return await HandleAuthorizationCodeGrantAsync(
+                    context,
+                    db,
+                    client,
+                    form,
+                    rawResource,
+                    baseUrl,
+                    settings,
+                    rateLimiter,
+                    ipKey,
+                    ct).ConfigureAwait(false);
+            }
+
+            if (string.Equals(grantType, "refresh_token", StringComparison.Ordinal))
+            {
+                if (OAuthClientJsonHelper.HasRefreshTokenGrant(client.GrantTypesJson))
+                {
+                    return await HandleRefreshTokenGrantAsync(
+                        context,
+                        db,
+                        client,
+                        form,
+                        rawResource,
+                        baseUrl,
+                        settings,
+                        rateLimiter,
+                        ipKey,
+                        ct).ConfigureAwait(false);
+                }
+            }
+            else
+            {
+                return OAuthError(StatusCodes.Status400BadRequest, "unsupported_grant_type", "Grant type is not supported.");
+            }
         }
 
-        if (string.Equals(grantType, "refresh_token", StringComparison.Ordinal))
-        {
-            return await HandleRefreshTokenGrantAsync(
-                context,
-                db,
-                client,
-                form,
-                rawResource,
-                baseUrl,
-                options.Value,
-                rateLimiter,
-                ipKey,
-                ct).ConfigureAwait(false);
-        }
+        // DB context released before AuditLogWriter opens its own DbContext.
+        await auditLogWriter.WriteAsync(new AuditLogEntry(
+            context.TraceIdentifier,
+            ServerConstants.ActorTypes.OAuth,
+            ProfileSlug: client.AllowedProfileSlug,
+            UpstreamSlug: null,
+            ToolName: "oauth.token",
+            ServerConstants.Decisions.Deny,
+            ErrorCode: "unauthorized_client",
+            DurationMs: 0,
+            Summary: "Refresh token grant denied: client is not authorized for refresh_token.",
+            TransportType: null,
+            ClientId: client.ClientId,
+            ActorName: client.ClientName), ct).ConfigureAwait(false);
 
-        return OAuthError(StatusCodes.Status400BadRequest, "unsupported_grant_type", "Grant type is not supported.");
+        return OAuthError(
+            StatusCodes.Status400BadRequest,
+            "unauthorized_client",
+            "Client is not authorized for refresh_token grant.");
     }
 
     private static async Task<IResult> HandleAuthorizationCodeGrantAsync(
@@ -853,7 +901,7 @@ public static class OAuthEndpoints
         IFormCollection form,
         string rawResource,
         string baseUrl,
-        MuaraOptions options,
+        GatewaySettingsSnapshot settings,
         AuthRateLimiter rateLimiter,
         string ipKey,
         CancellationToken ct)
@@ -951,18 +999,33 @@ public static class OAuthEndpoints
         }
 
         var familyId = TokenCrypto.GenerateFamilyId();
-        var pair = MintTokenPair(db, client.ClientId, authCode.Scope, authCode.ProfileSlug, familyId, now, options);
+        var allowRefreshToken = OAuthClientJsonHelper.HasRefreshTokenGrant(client.GrantTypesJson);
+        var pair = MintTokenPair(
+            db,
+            client.ClientId,
+            authCode.Scope,
+            authCode.ProfileSlug,
+            familyId,
+            now,
+            settings,
+            includeRefreshToken: allowRefreshToken);
         await db.SaveChangesAsync(ct).ConfigureAwait(false);
         await tx.CommitAsync(ct).ConfigureAwait(false);
 
-        return Results.Ok(new
+        var response = new Dictionary<string, object?>
         {
-            access_token = pair.AccessToken,
-            token_type = "Bearer",
-            expires_in = pair.ExpiresInSeconds,
-            refresh_token = pair.RefreshToken,
-            scope = authCode.Scope
-        });
+            ["access_token"] = pair.AccessToken,
+            ["token_type"] = "Bearer",
+            ["expires_in"] = pair.ExpiresInSeconds,
+            ["scope"] = authCode.Scope
+        };
+
+        if (pair.RefreshToken is not null)
+        {
+            response["refresh_token"] = pair.RefreshToken;
+        }
+
+        return Results.Ok(response);
     }
 
     private static async Task<IResult> HandleRefreshTokenGrantAsync(
@@ -972,7 +1035,7 @@ public static class OAuthEndpoints
         IFormCollection form,
         string rawResource,
         string baseUrl,
-        MuaraOptions options,
+        GatewaySettingsSnapshot settings,
         AuthRateLimiter rateLimiter,
         string ipKey,
         CancellationToken ct)
@@ -1065,7 +1128,15 @@ public static class OAuthEndpoints
             return OAuthError(StatusCodes.Status400BadRequest, "invalid_grant", "Refresh token has already been rotated.");
         }
 
-        var pair = MintTokenPair(db, client.ClientId, tokenRow.Scope, tokenRow.ProfileSlug, tokenRow.FamilyId, now, options);
+        var pair = MintTokenPair(
+            db,
+            client.ClientId,
+            tokenRow.Scope,
+            tokenRow.ProfileSlug,
+            tokenRow.FamilyId,
+            now,
+            settings,
+            includeRefreshToken: true);
         await db.SaveChangesAsync(ct).ConfigureAwait(false);
         await tx.CommitAsync(ct).ConfigureAwait(false);
 
@@ -1233,19 +1304,20 @@ public static class OAuthEndpoints
         return Results.Ok();
     }
 
-    private static (string AccessToken, string RefreshToken, int ExpiresInSeconds) MintTokenPair(
+    private static (string AccessToken, string? RefreshToken, int ExpiresInSeconds) MintTokenPair(
         MuaraDbContext db,
         string clientId,
         string scope,
         string profileSlug,
         string familyId,
         DateTimeOffset now,
-        MuaraOptions options)
+        GatewaySettingsSnapshot settings,
+        bool includeRefreshToken)
     {
-        var accessTtlMinutes = Math.Max(1, options.Auth.AccessTokenTtlMinutes);
-        var refreshTtlDays = Math.Max(1, options.Auth.RefreshTokenTtlDays);
+        var accessTtlMinutes = Math.Max(1, settings.AccessTokenTtlMinutes);
+        var refreshTtlDays = Math.Max(1, settings.RefreshTokenTtlDays);
         var accessToken = TokenCrypto.GenerateAccessToken();
-        var refreshToken = TokenCrypto.GenerateRefreshToken();
+        string? refreshToken = includeRefreshToken ? TokenCrypto.GenerateRefreshToken() : null;
         var createdIso = now.ToString("O", CultureInfo.InvariantCulture);
 
         db.OAuthTokens.Add(new OAuthTokenEntity
@@ -1261,18 +1333,21 @@ public static class OAuthEndpoints
             CreatedUtc = createdIso
         });
 
-        db.OAuthTokens.Add(new OAuthTokenEntity
+        if (refreshToken is not null)
         {
-            TokenHash = TokenCrypto.ComputeSha256Hex(refreshToken),
-            TokenType = ServerConstants.TokenTypes.Refresh,
-            ClientId = clientId,
-            Scope = scope,
-            ProfileSlug = profileSlug,
-            FamilyId = familyId,
-            ExpiresUtc = now.AddDays(refreshTtlDays).ToString("O", CultureInfo.InvariantCulture),
-            RevokedUtc = null,
-            CreatedUtc = createdIso
-        });
+            db.OAuthTokens.Add(new OAuthTokenEntity
+            {
+                TokenHash = TokenCrypto.ComputeSha256Hex(refreshToken),
+                TokenType = ServerConstants.TokenTypes.Refresh,
+                ClientId = clientId,
+                Scope = scope,
+                ProfileSlug = profileSlug,
+                FamilyId = familyId,
+                ExpiresUtc = now.AddDays(refreshTtlDays).ToString("O", CultureInfo.InvariantCulture),
+                RevokedUtc = null,
+                CreatedUtc = createdIso
+            });
+        }
 
         return (accessToken, refreshToken, accessTtlMinutes * 60);
     }
@@ -1306,6 +1381,7 @@ public static class OAuthEndpoints
         AuthorizeRequest req,
         IDbContextFactory<MuaraDbContext> dbContextFactory,
         MuaraOptions options,
+        IReadOnlyList<string> allowedRedirectUriPatterns,
         BoundPortsState boundPorts,
         CancellationToken ct)
     {
@@ -1373,7 +1449,7 @@ public static class OAuthEndpoints
 
         if (!RedirectUriValidator.TryValidateRedirectUri(
                 req.RedirectUri,
-                options.Auth.AllowedRedirectUriPatterns,
+                allowedRedirectUriPatterns,
                 out var parsedRedirectUri,
                 out var redirectError) ||
             parsedRedirectUri is null)

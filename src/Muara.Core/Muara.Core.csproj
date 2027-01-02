@@ -20,6 +20,9 @@
     <EmbeddedResource Include="..\..\db\migrations\002_v020_dcr_and_stdio.sql"
                       Link="Data\Sql\002_v020_dcr_and_stdio.sql"
                       LogicalName="Muara.Core.Sql.002_v020_dcr_and_stdio.sql" />
+    <EmbeddedResource Include="..\..\db\migrations\003_v030_settings_and_audit_clients.sql"
+                      Link="Data\Sql\003_v030_settings_and_audit_clients.sql"
+                      LogicalName="Muara.Core.Sql.003_v030_settings_and_audit_clients.sql" />
   </ItemGroup>
 
   <ItemGroup>

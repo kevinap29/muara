@@ -12,7 +12,8 @@ namespace Muara.Proxy;
 
 public sealed class UpstreamSessionPool(
     IOptions<MuaraOptions> options,
-    ILoggerFactory loggerFactory) : IAsyncDisposable
+    ILoggerFactory loggerFactory,
+    IGatewaySettingsProvider? settingsProvider = null) : IAsyncDisposable
 {
     private readonly ConcurrentDictionary<string, SessionSlot> _slots = new(StringComparer.Ordinal);
     private volatile bool _disposed;
@@ -118,7 +119,10 @@ public sealed class UpstreamSessionPool(
     {
         _disposed = true;
 
-        var shutdownSec = Math.Clamp(options.Value.Proxy.StdioShutdownTimeoutSeconds, 1, 10);
+        var shutdownSec = Math.Clamp(
+            settingsProvider?.Current.StdioShutdownTimeoutSeconds ?? options.Value.Proxy.StdioShutdownTimeoutSeconds,
+            1,
+            10);
         var gateTimeout = TimeSpan.FromSeconds(shutdownSec);
 
         foreach (var kvp in _slots)
